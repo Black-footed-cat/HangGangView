@@ -1,0 +1,735 @@
+//! H.264 access units travel in Annex B format. The encoder owns its input
+//! surfaces until ProcessInput transfers them to the MFT. Decoders copy out
+//! before releasing the sample, including the slice of a DXVA texture array.
+use std::{collections::VecDeque, mem::ManuallyDrop, ptr, slice};
+
+use anyhow::{bail, ensure, Context, Result};
+use bytes::Bytes;
+use hanggang_core::{
+    domain::StreamPreset,
+    protocol::{VideoFramePacket, MAX_VIDEO_PAYLOAD},
+};
+use windows::{
+    core::{Interface, GUID, VARIANT},
+    Win32::{
+        Foundation::RECT,
+        Graphics::{Direct3D11::*, Dxgi::Common::*},
+        Media::MediaFoundation::*,
+        System::Com::CoTaskMemFree,
+    },
+};
+
+/// Lives outside the event loop, outlasting all worker joins and COM objects.
+pub struct MediaFoundation;
+
+impl MediaFoundation {
+    pub fn start() -> Result<Self> {
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)? };
+        Ok(Self)
+    }
+}
+
+impl Drop for MediaFoundation {
+    fn drop(&mut self) {
+        unsafe { let _ = MFShutdown(); }
+    }
+}
+
+fn manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager> {
+    let mut token = 0;
+    let mut manager = None;
+    unsafe {
+        MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+        let manager = manager.context("DXGI device manager")?;
+        manager.ResetDevice(device, token)?;
+        Ok(manager)
+    }
+}
+
+fn nv12(device: &ID3D11Device, preset: StreamPreset, bind: u32) -> Result<ID3D11Texture2D> {
+    let staging = bind == 0;
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: preset.width(), Height: preset.height(), ArraySize: 1, MipLevels: 1,
+        Format: DXGI_FORMAT_NV12, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: if staging { D3D11_USAGE_STAGING } else { D3D11_USAGE_DEFAULT },
+        CPUAccessFlags: if staging { D3D11_CPU_ACCESS_READ.0 as u32 } else { 0 },
+        BindFlags: bind, MiscFlags: 0,
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+    texture.context("NV12 texture")
+}
+
+struct GpuBgraToNv12 {
+    source: (u32, u32),
+    device: ID3D11VideoDevice,
+    context: ID3D11VideoContext,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+}
+
+impl GpuBgraToNv12 {
+    fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, source: (u32, u32),
+           preset: StreamPreset) -> Result<Self> {
+        let device: ID3D11VideoDevice = device.cast()?;
+        let context: ID3D11VideoContext = context.cast()?;
+        let rate = DXGI_RATIONAL { Numerator: preset.fps(), Denominator: 1 };
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: rate, InputWidth: source.0, InputHeight: source.1,
+            OutputFrameRate: rate, OutputWidth: preset.width(), OutputHeight: preset.height(),
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        };
+        unsafe {
+            let enumerator = device.CreateVideoProcessorEnumerator(&desc)?;
+            let processor = device.CreateVideoProcessor(&enumerator, 0)?;
+            let src = RECT { left: 0, top: 0, right: source.0 as i32, bottom: source.1 as i32 };
+            let dst = RECT {
+                left: 0, top: 0, right: preset.width() as i32, bottom: preset.height() as i32,
+            };
+            context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src));
+            context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst));
+            // Full-range RGB desktop -> BT.709 (matrix bit 2), nominal 16-235 (bits 4-5).
+            context.VideoProcessorSetStreamColorSpace(&processor, 0,
+                &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
+            context.VideoProcessorSetOutputColorSpace(&processor,
+                &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) });
+            context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            Ok(Self { source, device, context, enumerator, processor })
+        }
+    }
+
+    fn convert(&self, input: &ID3D11Texture2D, output: &ID3D11Texture2D) -> Result<()> {
+        let mut src = None;
+        let mut dst = None;
+        let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D, ..Default::default()
+        };
+        let output_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D, ..Default::default()
+        };
+        unsafe {
+            self.device.CreateVideoProcessorInputView(input, &self.enumerator, &input_desc, Some(&mut src))?;
+            self.device.CreateVideoProcessorOutputView(output, &self.enumerator, &output_desc, Some(&mut dst))?;
+            let dst = dst.context("video processor output view")?;
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(), pInputSurface: ManuallyDrop::new(src), ..Default::default()
+            };
+            let result = self.context.VideoProcessorBlt(&self.processor, &dst, 0, slice::from_ref(&stream));
+            ManuallyDrop::drop(&mut stream.pInputSurface);
+            result?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction { Encode, Decode }
+
+fn enumerate(kind: Direction, hardware: bool) -> Result<Vec<IMFActivate>> {
+    let flags = if hardware {
+        MFT_ENUM_FLAG_HARDWARE.0
+    } else {
+        MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0
+    };
+    let filter = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+    let (category, input, output) = match kind {
+        Direction::Encode => (MFT_CATEGORY_VIDEO_ENCODER, None, Some(ptr::from_ref(&filter))),
+        Direction::Decode => (MFT_CATEGORY_VIDEO_DECODER, Some(ptr::from_ref(&filter)), None),
+    };
+    let mut array = ptr::null_mut();
+    let mut count = 0;
+    unsafe {
+        MFTEnumEx(category, MFT_ENUM_FLAG(flags | MFT_ENUM_FLAG_SORTANDFILTER.0),
+                  input, output, &mut array, &mut count)?;
+        if array.is_null() {
+            return Ok(Vec::new());
+        }
+        // MFTEnumEx gives us one reference per entry and a CoTaskMem array.
+        let items = slice::from_raw_parts_mut(array, count as usize)
+            .iter_mut().filter_map(Option::take).collect();
+        CoTaskMemFree(Some(array.cast()));
+        Ok(items)
+    }
+}
+
+fn media_type(preset: StreamPreset, format: GUID) -> Result<IMFMediaType> {
+    let pair = |a: u32, b: u32| (u64::from(a) << 32) | u64::from(b);
+    unsafe {
+        let ty = MFCreateMediaType()?;
+        ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        ty.SetGUID(&MF_MT_SUBTYPE, &format)?;
+        ty.SetUINT64(&MF_MT_FRAME_SIZE, pair(preset.width(), preset.height()))?;
+        ty.SetUINT64(&MF_MT_FRAME_RATE, pair(preset.fps(), 1))?;
+        ty.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
+        ty.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        if format == MFVideoFormat_NV12 {
+            ty.SetUINT32(&MF_MT_DEFAULT_STRIDE, preset.width())?;
+            ty.SetUINT32(&MF_MT_SAMPLE_SIZE, image_bytes(preset))?;
+            ty.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1)?;
+            ty.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+        }
+        Ok(ty)
+    }
+}
+
+fn image_bytes(preset: StreamPreset) -> u32 {
+    preset.width() * preset.height() * 3 / 2
+}
+
+fn property(api: &ICodecAPI, key: &GUID, value: impl Into<VARIANT>) {
+    unsafe { let _ = api.SetValue(key, &value.into()); }
+}
+
+fn configure_encoder(mft: &IMFTransform, preset: StreamPreset) -> Result<()> {
+    let bitrate = preset.bitrate_kbps() * 1000;
+    if let Ok(api) = mft.cast::<ICodecAPI>() {
+        property(&api, &CODECAPI_AVLowLatencyMode, true);
+        property(&api, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32);
+        property(&api, &CODECAPI_AVEncCommonMeanBitRate, bitrate);
+        property(&api, &CODECAPI_AVEncMPVGOPSize, preset.fps() * 2);
+    }
+    unsafe {
+        let output = media_type(preset, MFVideoFormat_H264)?;
+        output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+        output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+        mft.SetOutputType(0, &output, 0)?;
+        mft.SetInputType(0, &media_type(preset, MFVideoFormat_NV12)?, 0)?;
+    }
+    Ok(())
+}
+
+fn select_output(mft: &IMFTransform, kind: Direction) -> Result<()> {
+    let wanted = match kind {
+        Direction::Decode => MFVideoFormat_NV12,
+        Direction::Encode => MFVideoFormat_H264,
+    };
+    unsafe {
+        for index in 0..64 {
+            let ty = mft.GetOutputAvailableType(0, index)?;
+            if ty.GetGUID(&MF_MT_SUBTYPE)? == wanted && mft.SetOutputType(0, &ty, 0).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    bail!("unsupported H.264 output")
+}
+
+fn sample_with(buffer: &IMFMediaBuffer) -> Result<IMFSample> {
+    unsafe {
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(buffer)?;
+        Ok(sample)
+    }
+}
+
+fn compressed(bytes: &[u8]) -> Result<IMFSample> {
+    ensure!(!bytes.is_empty() && bytes.len() <= MAX_VIDEO_PAYLOAD, "invalid H.264 sample");
+    unsafe {
+        let buffer = MFCreateMemoryBuffer(bytes.len() as u32)?;
+        let mut dest = ptr::null_mut();
+        buffer.Lock(&mut dest, None, None)?;
+        ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len());
+        buffer.Unlock()?;
+        buffer.SetCurrentLength(bytes.len() as u32)?;
+        sample_with(&buffer)
+    }
+}
+
+fn read_buffer<T>(sample: &IMFSample, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+    unsafe {
+        let buffer = sample.ConvertToContiguousBuffer()?;
+        let mut data = ptr::null_mut();
+        let mut size = 0;
+        buffer.Lock(&mut data, None, Some(&mut size))?;
+        let result = if data.is_null() || size == 0 {
+            Err(anyhow::anyhow!("empty media buffer"))
+        } else {
+            read(slice::from_raw_parts(data, size as usize))
+        };
+        buffer.Unlock()?;
+        result
+    }
+}
+
+struct Transform {
+    mft: IMFTransform,
+    activation: IMFActivate,
+    manager: Option<IMFDXGIDeviceManager>,
+    events: Option<IMFMediaEventGenerator>,
+    input_credit: usize,
+    output_credit: usize,
+    sync_pending: bool,
+    kind: Direction,
+    preset: StreamPreset,
+}
+
+impl Transform {
+    fn open(device: &ID3D11Device, preset: StreamPreset, kind: Direction, cpu: bool) -> Result<Self> {
+        let dxgi = manager(device).ok();
+        for hardware in [true, false] {
+            if hardware && cpu {
+                continue;
+            }
+            for activation in enumerate(kind, hardware).unwrap_or_default() {
+                // The Microsoft inbox decoder is a synchronous MFT with optional DXVA.
+                let gpu = !cpu && (hardware || kind == Direction::Decode);
+                let manager = if gpu { dxgi.as_ref() } else { None };
+                match Self::activate(&activation, preset, kind, manager) {
+                    Ok(transform) => return Ok(transform),
+                    Err(error) => {
+                        tracing::debug!(%error, hardware, "skipping MFT");
+                        unsafe { let _ = activation.ShutdownObject(); }
+                        if !hardware && gpu {
+                            if let Ok(transform) = Self::activate(&activation, preset, kind, None) {
+                                return Ok(transform);
+                            }
+                            unsafe { let _ = activation.ShutdownObject(); }
+                        }
+                    }
+                }
+            }
+        }
+        bail!("사용할 수 있는 H.264 코덱이 없습니다")
+    }
+
+    fn activate(activation: &IMFActivate, preset: StreamPreset, kind: Direction,
+                dxgi: Option<&IMFDXGIDeviceManager>) -> Result<Self> {
+        unsafe {
+            let mft: IMFTransform = activation.ActivateObject()?;
+            let mut events = None;
+            if let Ok(attrs) = mft.GetAttributes() {
+                if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) == 1 {
+                    attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                    events = Some(mft.cast()?);
+                }
+                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            }
+            let manager = dxgi.filter(|mgr| {
+                mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize).is_ok()
+            }).cloned();
+            match kind {
+                Direction::Encode => configure_encoder(&mft, preset)?,
+                Direction::Decode => {
+                    if let Ok(api) = mft.cast::<ICodecAPI>() {
+                        property(&api, &CODECAPI_AVLowLatencyMode, true);
+                    }
+                    mft.SetInputType(0, &media_type(preset, MFVideoFormat_H264)?, 0)?;
+                    select_output(&mft, kind)?;
+                }
+            }
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            Ok(Self {
+                mft, activation: activation.clone(), manager, events, input_credit: 0,
+                output_credit: 0, sync_pending: false, kind, preset,
+            })
+        }
+    }
+
+    fn poll_events(&mut self) -> Result<()> {
+        let Some(events) = &self.events else { return Ok(()) };
+        unsafe {
+            loop {
+                let event = match events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    Ok(event) => event,
+                    Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                    Err(err) => return Err(err.into()),
+                };
+                event.GetStatus()?.ok()?;
+                let ty = event.GetType()?;
+                if ty == METransformNeedInput.0 as u32 {
+                    self.input_credit += 1;
+                } else if ty == METransformHaveOutput.0 as u32 {
+                    self.output_credit += 1;
+                } else if ty == MEError.0 as u32 {
+                    bail!("asynchronous H.264 transform failed");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn can_input(&self) -> bool {
+        self.events.is_none() || self.input_credit > 0
+    }
+
+    fn submit(&mut self, sample: &IMFSample, timestamp_us: u64) -> Result<bool> {
+        unsafe {
+            sample.SetSampleTime(i64::try_from(timestamp_us)?.saturating_mul(10))?;
+            sample.SetSampleDuration(10_000_000 / i64::from(self.preset.fps()))?;
+            self.input_credit = self.input_credit.saturating_sub(1);
+            self.sync_pending = true;
+            match self.mft.ProcessInput(0, sample, 0) {
+                Ok(()) => Ok(true),
+                Err(error) if error.code() == MF_E_NOTACCEPTING => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        }
+    }
+
+    fn output(&mut self) -> Result<Option<IMFSample>> {
+        self.poll_events()?;
+        let ready = if self.events.is_some() {
+            self.output_credit > 0
+        } else {
+            self.sync_pending
+        };
+        if !ready {
+            return Ok(None);
+        }
+        self.output_credit = self.output_credit.saturating_sub(1);
+        unsafe {
+            for _ in 0..4 {
+                let info = self.mft.GetOutputStreamInfo(0)?;
+                let provides = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32;
+                let can_provide = MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32;
+                let sample = if info.dwFlags & (provides | can_provide) != 0 {
+                    None
+                } else {
+                    let size = if info.cbSize != 0 { info.cbSize } else { image_bytes(self.preset) };
+                    let buffer = MFCreateAlignedMemoryBuffer(size, info.cbAlignment.saturating_sub(1))?;
+                    Some(sample_with(&buffer)?)
+                };
+                let mut data = MFT_OUTPUT_DATA_BUFFER {
+                    pSample: ManuallyDrop::new(sample), ..Default::default()
+                };
+                let mut status = 0;
+                let result = self.mft.ProcessOutput(0, slice::from_mut(&mut data), &mut status);
+                // windows-rs projects these two COM fields as ManuallyDrop. Take both
+                // even on NEED_MORE_INPUT, format renegotiation, and fatal errors.
+                let sample = ManuallyDrop::take(&mut data.pSample);
+                ManuallyDrop::drop(&mut data.pEvents);
+                match result {
+                    Ok(()) if data.dwStatus & 0x300 == 0x300 => return Ok(None),
+                    Ok(()) => return Ok(sample),
+                    Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        self.sync_pending = false;
+                        return Ok(None);
+                    }
+                    Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        select_output(&self.mft, self.kind)?;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        bail!("repeated H.264 stream changes")
+    }
+}
+
+impl Drop for Transform {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            let _ = self.activation.ShutdownObject();
+        }
+    }
+}
+
+/// Split both three- and four-byte Annex B start codes, retaining the prefix.
+fn nals(bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut starts = bytes.windows(3).enumerate()
+        .filter(|(_, b)| *b == [0, 0, 1])
+        .map(|(i, _)| (if i > 0 && bytes[i - 1] == 0 { i - 1 } else { i }, i + 3))
+        .peekable();
+    std::iter::from_fn(move || {
+        let (start, header) = starts.next()?;
+        let end = starts.peek().map_or(bytes.len(), |next| next.0);
+        Some((bytes.get(header)? & 0x1f, &bytes[start..end]))
+    })
+}
+
+#[derive(Default)]
+struct ParameterSets {
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+}
+
+impl ParameterSets {
+    fn inspect(&mut self, data: &[u8]) -> (bool, bool, bool) {
+        let (mut idr, mut sps, mut pps) = (false, false, false);
+        for (kind, unit) in nals(data) {
+            match kind {
+                5 => idr = true,
+                7 => { self.sps = unit.to_vec(); sps = true; }
+                8 => { self.pps = unit.to_vec(); pps = true; }
+                _ => {}
+            }
+        }
+        (idr, sps, pps)
+    }
+
+    fn packet(&mut self, data: &[u8]) -> (u8, Bytes) {
+        let (idr, sps, pps) = self.inspect(data);
+        let mut flags = if idr { VideoFramePacket::KEYFRAME } else { 0 };
+        let mut payload = Vec::with_capacity(data.len());
+        if idr && !(sps && pps) && !self.sps.is_empty() && !self.pps.is_empty() {
+            // A partial header must still precede the IDR in SPS, PPS order.
+            payload.extend_from_slice(&self.sps);
+            payload.extend_from_slice(&self.pps);
+            for (kind, unit) in nals(data) {
+                if !matches!(kind, 7 | 8) {
+                    payload.extend_from_slice(unit);
+                }
+            }
+            flags |= VideoFramePacket::SPS_PPS;
+        } else {
+            payload.extend_from_slice(data);
+            if sps && pps {
+                flags |= VideoFramePacket::SPS_PPS;
+            }
+        }
+        (flags, payload.into())
+    }
+}
+
+pub struct VideoEncoder {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    transform: Transform,
+    scaler: Option<GpuBgraToNv12>,
+    staging: Option<ID3D11Texture2D>,
+    parameters: ParameterSets,
+    ready: VecDeque<VideoFramePacket>,
+    force: bool,
+    in_flight: usize,
+    seq: u32,
+}
+
+impl VideoEncoder {
+    pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, preset: StreamPreset,
+               cpu: bool) -> Result<Self> {
+        let transform = Transform::open(device, preset, Direction::Encode, cpu)?;
+        let mut parameters = ParameterSets::default();
+        unsafe {
+            if let Ok(ty) = transform.mft.GetOutputCurrentType(0) {
+                if let Ok(size) = ty.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) {
+                    let mut header = vec![0; size as usize];
+                    if ty.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut header, None).is_ok() {
+                        parameters.inspect(&header);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            device: device.clone(), context: context.clone(), transform, parameters,
+            scaler: None, staging: None, ready: VecDeque::new(), force: true, in_flight: 0, seq: 0,
+        })
+    }
+
+    pub fn request_keyframe(&mut self) {
+        self.force = true;
+    }
+
+    fn input(&mut self, texture: &ID3D11Texture2D) -> Result<IMFSample> {
+        let preset = self.transform.preset;
+        let size = image_bytes(preset);
+        unsafe {
+            let buffer = if self.transform.manager.is_some() {
+                MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?
+            } else {
+                if self.staging.is_none() {
+                    self.staging = Some(nv12(&self.device, preset, 0)?);
+                }
+                let staging = self.staging.as_ref().context("NV12 staging")?;
+                self.context.CopyResource(staging, texture);
+                let buffer = MFCreateMemoryBuffer(size)?;
+                let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+                let mut dst = ptr::null_mut();
+                let locked = buffer.Lock(&mut dst, None, None);
+                if locked.is_ok() {
+                    let width = preset.width() as usize;
+                    for row in 0..size as usize / width {
+                        let src = map.pData.cast::<u8>().add(row * map.RowPitch as usize);
+                        ptr::copy_nonoverlapping(src, dst.add(row * width), width);
+                    }
+                }
+                self.context.Unmap(staging, 0);
+                locked?;
+                buffer.Unlock()?;
+                buffer
+            };
+            buffer.SetCurrentLength(size)?;
+            sample_with(&buffer)
+        }
+    }
+
+    pub fn encode(&mut self, bgra_tex: &ID3D11Texture2D, src_w: u32, src_h: u32,
+                  timestamp_us: u64) -> Result<Option<VideoFramePacket>> {
+        let preset = self.transform.preset;
+        self.transform.poll_events()?;
+        if self.transform.can_input() {
+            let source = (src_w, src_h);
+            if self.scaler.as_ref().is_none_or(|s| s.source != source) {
+                self.scaler = Some(GpuBgraToNv12::new(&self.device, &self.context, source, preset)?);
+            }
+            // A hardware MFT may retain this surface after ProcessInput returns.
+            let bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            let texture = nv12(&self.device, preset, bind.0 as u32)?;
+            self.scaler.as_ref().context("video processor")?.convert(bgra_tex, &texture)?;
+            let sample = self.input(&texture)?;
+            if self.force {
+                if let Ok(api) = self.transform.mft.cast::<ICodecAPI>() {
+                    property(&api, &CODECAPI_AVEncVideoForceKeyFrame, 1u32);
+                }
+            }
+            if self.transform.submit(&sample, timestamp_us)? {
+                self.force = false;
+                self.in_flight += 1;
+            }
+        }
+        self.poll()
+    }
+
+    pub fn output_pending(&self) -> bool {
+        !self.ready.is_empty() || (self.transform.events.is_some() && self.in_flight > 0)
+    }
+
+    pub fn poll(&mut self) -> Result<Option<VideoFramePacket>> {
+        let preset = self.transform.preset;
+        while let Some(sample) = self.transform.output()? {
+            self.in_flight = self.in_flight.saturating_sub(1);
+            let time = unsafe { sample.GetSampleTime()? };
+            let (flags, payload) = read_buffer(&sample, |bytes| Ok(self.parameters.packet(bytes)))?;
+            ensure!(payload.len() <= MAX_VIDEO_PAYLOAD, "oversized access unit");
+            self.ready.push_back(VideoFramePacket {
+                width: preset.width() as u16, height: preset.height() as u16, flags,
+                seq: self.seq, timestamp_us: time.max(0) as u64 / 10, payload,
+            });
+            self.seq = self.seq.wrapping_add(1);
+        }
+        Ok(self.ready.pop_front())
+    }
+}
+
+pub struct DecodedFrame {
+    pub texture: ID3D11Texture2D,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct VideoDecoder {
+    context: ID3D11DeviceContext,
+    texture: ID3D11Texture2D,
+    transform: Transform,
+    pending: VecDeque<VideoFramePacket>,
+    next_seq: Option<u32>,
+}
+
+impl VideoDecoder {
+    pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, preset: StreamPreset,
+               cpu: bool) -> Result<Self> {
+        Ok(Self {
+            transform: Transform::open(device, preset, Direction::Decode, cpu)?,
+            context: context.clone(),
+            texture: nv12(device, preset, D3D11_BIND_SHADER_RESOURCE.0 as u32)?,
+            pending: VecDeque::new(), next_seq: None,
+        })
+    }
+
+    pub fn decode(&mut self, packet: &VideoFramePacket) -> Result<Option<DecodedFrame>> {
+        let preset = self.transform.preset;
+        ensure!(u32::from(packet.width) == preset.width() && u32::from(packet.height) == preset.height(),
+                "stream size changed");
+        let idr = packet.is_keyframe() && nals(&packet.payload).any(|(kind, _)| kind == 5);
+        if !idr && self.next_seq.is_none() {
+            return Ok(None);
+        }
+        ensure!(idr || self.next_seq == Some(packet.seq), "missing video frame");
+        ensure!(self.pending.len() < 8, "decoder backlog");
+        self.next_seq = Some(packet.seq.wrapping_add(1));
+        self.pending.push_back(packet.clone());
+        self.poll()
+    }
+
+    pub fn poll(&mut self) -> Result<Option<DecodedFrame>> {
+        let preset = self.transform.preset;
+        let mut frame = None;
+        loop {
+            while let Some(sample) = self.transform.output()? {
+                self.copy(&sample)?;
+                frame = Some(DecodedFrame {
+                    texture: self.texture.clone(), width: preset.width(), height: preset.height(),
+                });
+            }
+            if !self.transform.can_input() {
+                break;
+            }
+            let Some(packet) = self.pending.pop_front() else { break };
+            let sample = compressed(&packet.payload)?;
+            if !self.transform.submit(&sample, packet.timestamp_us)? {
+                // Keep reference frames in order while the MFT drains.
+                self.pending.push_front(packet);
+                break;
+            }
+        }
+        Ok(frame)
+    }
+
+    fn copy(&self, sample: &IMFSample) -> Result<()> {
+        let preset = self.transform.preset;
+        let (width, height) = (preset.width(), preset.height());
+        unsafe {
+            let buffer = sample.GetBufferByIndex(0)?;
+            if let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>() {
+                let mut raw = ptr::null_mut();
+                dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+                ensure!(!raw.is_null(), "missing DXVA texture");
+                let src = ID3D11Texture2D::from_raw(raw);
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                src.GetDesc(&mut desc);
+                ensure!(desc.Format == DXGI_FORMAT_NV12 && desc.Width >= width && desc.Height >= height,
+                        "unexpected DXVA output");
+                let region = D3D11_BOX {
+                    left: 0, top: 0, front: 0, right: width, bottom: height, back: 1,
+                };
+                self.context.CopySubresourceRegion(
+                    &self.texture, 0, 0, 0, 0, &src, dxgi.GetSubresourceIndex()?, Some(&region),
+                );
+                return Ok(());
+            }
+
+            // Some decoders pad 1080-line output to 1088, including in system memory.
+            let output = self.transform.mft.GetOutputCurrentType(0)?;
+            let stride = output.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(width);
+            let rows = output.GetUINT64(&MF_MT_FRAME_SIZE).map_or(height, |size| size as u32);
+            ensure!(stride >= width && stride <= 16384 && (height..=4096).contains(&rows),
+                    "invalid decoder stride");
+            read_buffer(sample, |data| {
+                let pitch = stride as usize;
+                let y = height as usize * pitch;
+                let uv = rows as usize * pitch;
+                ensure!(data.len() >= uv + y / 2, "truncated NV12 sample");
+                if y == uv {
+                    self.context.UpdateSubresource(&self.texture, 0, None, data.as_ptr().cast(), stride, 0);
+                } else {
+                    let packed = [&data[..y], &data[uv..uv + y / 2]].concat();
+                    self.context.UpdateSubresource(&self.texture, 0, None, packed.as_ptr().cast(), stride, 0);
+                }
+                Ok(())
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idr_recovers_parameter_sets_and_preserves_prefixes() {
+        let mut cache = ParameterSets::default();
+        let headers = [0, 0, 0, 1, 0x67, 22, 0, 0, 1, 0x68, 33];
+        let idr = [0, 0, 1, 0x65, 44];
+        let (flags, _) = cache.packet(&headers);
+        assert_eq!(flags, VideoFramePacket::SPS_PPS);
+        let (flags, bytes) = cache.packet(&idr);
+        assert_eq!(flags, VideoFramePacket::KEYFRAME | VideoFramePacket::SPS_PPS);
+        assert_eq!(&bytes[..], [&headers[..], &idr[..]].concat());
+        assert_eq!(cache.packet(&bytes).1, bytes);
+        assert_eq!(cache.packet(&[0, 0, 1, 0x41, 55]).0, 0);
+    }
+}

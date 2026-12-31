@@ -1,0 +1,42 @@
+name: Build Windows Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test hanggang-core
+        run: cargo test -p hanggang-core -- --nocapture
+
+      - name: Clippy check (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release -p hanggang-app
+
+      - name: Upload HangGangView.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HangGangView-windows-x64
+          path: target/release/HangGangView.exe
+          if-no-files-found: error

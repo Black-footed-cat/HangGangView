@@ -128,6 +128,15 @@ fn viewport(x: f32, y: f32, w: f32, h: f32) -> D3D11_VIEWPORT {
     }
 }
 
+type Planes = [Option<ID3D11ShaderResourceView>; 2];
+
+fn nv12_planes(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Result<Planes> {
+    Ok([
+        Some(view(device, texture, DXGI_FORMAT_R8_UNORM)?),
+        Some(view(device, texture, DXGI_FORMAT_R8G8_UNORM)?),
+    ])
+}
+
 pub struct D3dRenderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -138,7 +147,8 @@ pub struct D3dRenderer {
     sampler: ID3D11SamplerState,
     blend: ID3D11BlendState,
     tile: Program,
-    planes: HashMap<usize, [Option<ID3D11ShaderResourceView>; 2]>,
+    // Retain failed textures too, so a new texture cannot reuse a cached pointer.
+    planes: HashMap<usize, Result<Planes, ID3D11Texture2D>>,
     gui: Gui,
 }
 
@@ -237,13 +247,14 @@ impl D3dRenderer {
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             for &(r, tex) in tiles {
                 let key = tex.as_raw() as usize;
-                if let std::collections::hash_map::Entry::Vacant(entry) = self.planes.entry(key) {
-                    entry.insert([
-                        Some(view(&self.device, tex, DXGI_FORMAT_R8_UNORM)?),
-                        Some(view(&self.device, tex, DXGI_FORMAT_R8G8_UNORM)?),
-                    ]);
-                }
-                ctx.PSSetShaderResources(0, Some(&self.planes[&key]));
+                let planes = self.planes.entry(key).or_insert_with(|| {
+                    nv12_planes(&self.device, tex).map_err(|error| {
+                        tracing::warn!(%error, texture = key, "skipping unsupported NV12 tile");
+                        tex.clone()
+                    })
+                });
+                let Ok(views) = planes else { continue };
+                ctx.PSSetShaderResources(0, Some(views));
                 ctx.RSSetViewports(Some(&[viewport(r.x, r.y, r.width, r.height)]));
                 ctx.Draw(4, 0);
             }

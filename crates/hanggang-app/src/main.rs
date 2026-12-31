@@ -9,7 +9,7 @@ mod video_codec;
 mod windows_capture;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -49,6 +49,7 @@ use ui::{UiAction, View};
 use video_codec::{DecodedFrame, MediaFoundation, VideoDecoder, VideoEncoder};
 use windows_capture::{enumerate_windows, valid_target, CaptureTarget, WgcCapturer};
 
+const KEYFRAME_RETRY: Duration = Duration::from_millis(750);
 const HOTKEY_INTERVAL: Duration = Duration::from_millis(40);
 
 struct CaptureWorker {
@@ -115,7 +116,6 @@ impl CapturePump {
         let start = Instant::now();
         let mut deadline = start;
         let mut last = None;
-        let mut repeat = true;
         while !self.stop.load(Ordering::Acquire) {
             let now = Instant::now();
             let result = if now < deadline {
@@ -133,7 +133,6 @@ impl CapturePump {
                 deadline = (deadline + interval).max(now);
                 if self.keyframe.swap(false, Ordering::AcqRel) {
                     encoder.request_keyframe();
-                    repeat = true;
                 }
                 let frame = capture.try_acquire_frame();
                 if let Some(err) = capture.error.take() {
@@ -144,7 +143,7 @@ impl CapturePump {
                     last = frame;
                 }
                 match &last {
-                    Some(frame) if fresh || repeat => {
+                    Some(frame) if fresh || encoder.needs_keyframe() => {
                         let stamp = start.elapsed().as_micros() as u64;
                         encoder.encode(&frame.texture, frame.width, frame.height, stamp)
                     }
@@ -152,35 +151,45 @@ impl CapturePump {
                 }
             };
             match result {
-                Ok(Some(packet)) => self.send(packet, &mut repeat),
+                Ok(Some(packet)) => {
+                    if self.tx.try_send(NetCommand::SendVideoFrame(packet)).is_err() {
+                        encoder.request_keyframe();
+                    }
+                }
                 Ok(None) => {}
                 Err(error) if !cpu => {
                     tracing::warn!(%error, "retrying with CPU H.264 encoder");
                     cpu = true;
                     encoder = VideoEncoder::new(&self.device, &self.context, self.preset, true)?;
-                    repeat = true;
                 }
                 Err(error) => return Err(error),
             }
         }
         Ok(())
     }
+}
 
-    fn send(&self, packet: VideoFramePacket, repeat: &mut bool) {
-        if packet.is_keyframe() {
-            *repeat = false;
-        }
-        if self.tx.try_send(NetCommand::SendVideoFrame(packet)).is_err() {
-            self.keyframe.store(true, Ordering::Release);
+struct PeerPrefs {
+    audio_muted: bool,
+    audio_volume: f32,
+    video_paused_by_me: bool,
+}
+
+impl From<&RemotePeer> for PeerPrefs {
+    fn from(peer: &RemotePeer) -> Self {
+        Self {
+            audio_muted: peer.audio_muted_by_me,
+            audio_volume: peer.audio_volume,
+            video_paused_by_me: peer.video_paused_by_me,
         }
     }
 }
 
 struct Feed {
-    decoder: VideoDecoder,
+    decoder: Option<VideoDecoder>,
     frame: Option<DecodedFrame>,
     preset: StreamPreset,
-    cpu: bool,
+    last_kf_request: Option<Instant>,
 }
 
 impl Feed {
@@ -193,16 +202,42 @@ impl Feed {
         }
     }
 
-    fn receive(&mut self, renderer: &D3dRenderer, packet: &VideoFramePacket) -> Result<bool> {
-        let frame = match self.decoder.decode(packet) {
-            Err(error) if packet.is_keyframe() && !self.cpu => {
-                tracing::warn!(%error, "retrying with CPU H.264 decoder");
-                self.cpu = true;
-                self.decoder = VideoDecoder::new(renderer.device(), renderer.context(), self.preset, true)?;
-                self.decoder.decode(packet)?
-            }
-            other => other?,
+    fn reset(&mut self) {
+        // Preserve the retry deadline even when consecutive IDRs fail.
+        self.decoder = None;
+        self.frame = None;
+    }
+
+    fn request_due(&self, now: Instant) -> bool {
+        self.frame.is_none()
+            && self.last_kf_request.is_none_or(|last| now.duration_since(last) >= KEYFRAME_RETRY)
+    }
+
+    fn receive(&mut self, renderer: &D3dRenderer, packet: &VideoFramePacket, cpu: bool) -> Result<bool> {
+        if self.preset.width() != u32::from(packet.width)
+            || self.preset.height() != u32::from(packet.height)
+        {
+            return Ok(false);
+        }
+        let decoder = match self.decoder {
+            Some(ref mut decoder) => decoder,
+            None if !packet.is_keyframe() => return Ok(false),
+            None => self.decoder.insert(VideoDecoder::new(
+                renderer.device(), renderer.context(), self.preset, cpu,
+            )?),
         };
+        if decoder.has_gap(packet) {
+            // Packet loss requires a fresh IDR, but says nothing about GPU health.
+            self.reset();
+            return Ok(true);
+        }
+        let frame = decoder.decode(packet)?;
+        Ok(self.accept(frame))
+    }
+
+    fn poll(&mut self) -> Result<bool> {
+        let Some(decoder) = &mut self.decoder else { return Ok(false) };
+        let frame = decoder.poll()?;
         Ok(self.accept(frame))
     }
 }
@@ -305,6 +340,8 @@ struct App {
     audio: Option<GameAudioCapturer>,
     mixer: Option<SquadAudioMixer>,
     feeds: HashMap<PeerId, Feed>,
+    sw_decode_peers: HashSet<PeerId>,
+    peer_prefs: HashMap<PeerId, PeerPrefs>,
     desktop: Option<Desktop>,
     minimized: bool,
     f9: bool,
@@ -320,7 +357,8 @@ impl App {
         Self {
             view: View { config: saved.clone(), ..Default::default() },
             saved, save_at: None, tx, rx, controls: VecDeque::new(), receivers: 0,
-            capture: None, audio: None, mixer: None, feeds: HashMap::new(), desktop: None,
+            capture: None, audio: None, mixer: None, feeds: HashMap::new(),
+            sw_decode_peers: HashSet::new(), peer_prefs: HashMap::new(), desktop: None,
             minimized: false, f9: false, next_hotkey: Instant::now(), copied_until: None, fatal: None,
         }
     }
@@ -449,7 +487,7 @@ impl App {
         self.capture = None;
         self.audio = None;
         self.mixer = None;
-        self.feeds.clear();
+        self.reset_peers();
         self.receivers = 0;
         self.controls.clear();
         if let Some(d) = &mut self.desktop {
@@ -462,12 +500,30 @@ impl App {
         self.copied_until = None;
     }
 
-    fn pause(&mut self, id: &PeerId, paused: bool) {
+    fn reset_peers(&mut self) {
+        self.feeds.clear();
+        self.sw_decode_peers.clear();
+        self.peer_prefs.clear();
+    }
+
+    fn reset_feed(&mut self, id: &PeerId) {
         self.feeds.remove(id);
-        self.control(NetCommand::SetPeerVideoPaused { peer_id: id.clone(), paused });
-        if !paused {
-            self.control(NetCommand::RequestKeyframe { peer_id: id.clone() });
+        let Some(peer) = self.peer(id) else { return };
+        if self.minimized || peer.video_paused_by_me || !peer.video_live {
+            return;
         }
+        if let Some(preset) = StreamPreset::ALL.into_iter().find(|p| {
+            p.width() == peer.width && p.height() == peer.height && p.fps() as f32 == peer.fps
+        }) {
+            self.feeds.insert(id.clone(), Feed {
+                decoder: None, frame: None, preset, last_kf_request: None,
+            });
+        }
+    }
+
+    fn pause(&mut self, id: &PeerId, paused: bool) {
+        self.control(NetCommand::SetPeerVideoPaused { peer_id: id.clone(), paused });
+        self.reset_feed(id);
     }
 
     fn minimize(&mut self, minimized: bool) {
@@ -499,6 +555,7 @@ impl App {
                 } else {
                     peer.audio_muted_by_me = !peer.audio_muted_by_me;
                 }
+                self.peer_prefs.insert(id.clone(), PeerPrefs::from(&*peer));
                 if let Some(mixer) = &self.mixer {
                     apply_gain(mixer, peer);
                 }
@@ -585,6 +642,7 @@ impl App {
                     if let Some(peer) = room.peers.iter_mut().find(|p| p.id == id) {
                         let paused = !peer.video_paused_by_me;
                         peer.video_paused_by_me = paused;
+                        self.peer_prefs.insert(id.clone(), PeerPrefs::from(&*peer));
                         if matches!(&room.layout, LayoutMode::Focused(current) if current == &id) {
                             room.layout = LayoutMode::AutoGrid;
                         }
@@ -599,6 +657,7 @@ impl App {
     }
 
     fn enter_room(&mut self, self_id: PeerId, ticket: String, is_host: bool) {
+        self.reset_peers();
         self.view.ticket.clear();
         self.view.room = RoomState::Active(ActiveRoom {
             is_host, ticket, self_id, self_name: self.view.config.nickname.clone(),
@@ -613,35 +672,17 @@ impl App {
     }
 
     fn video(&mut self, id: &PeerId, packet: &VideoFramePacket) -> Result<bool> {
-        let Some(peer) = self.peer(id) else { return Ok(false) };
-        if self.minimized || peer.video_paused_by_me || !peer.video_live {
-            return Ok(false);
-        }
-        let Some(preset) = StreamPreset::ALL.into_iter().find(|p| {
-            p.width() == peer.width && p.height() == peer.height && p.fps() as f32 == peer.fps
-        }) else { return Ok(false) };
-        if preset.width() != packet.width as u32 || preset.height() != packet.height as u32 {
-            return Ok(false);
-        }
-        let renderer = &self.desktop.as_ref().context("renderer unavailable")?.renderer;
-        let feed = match self.feeds.entry(id.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                if !packet.is_keyframe() {
-                    return Ok(false);
-                }
-                let decoder = VideoDecoder::new(renderer.device(), renderer.context(), preset, false)?;
-                entry.insert(Feed { decoder, frame: None, preset, cpu: false })
-            }
-        };
-        feed.receive(renderer, packet)
+        let Some(feed) = self.feeds.get_mut(id) else { return Ok(false) };
+        let Some(desktop) = &self.desktop else { return Ok(false) };
+        feed.receive(&desktop.renderer, packet, self.sw_decode_peers.contains(id))
     }
 
     fn recover(&mut self, peer_id: PeerId, error: anyhow::Error) {
-        tracing::warn!(%error, "recovering remote video");
-        self.feeds.remove(&peer_id);
-        self.control(NetCommand::RequestKeyframe { peer_id });
-        self.redraw();
+        tracing::warn!(%error, "recovering remote video with software decoding");
+        if let Some(feed) = self.feeds.get_mut(&peer_id) {
+            feed.reset();
+            self.sw_decode_peers.insert(peer_id);
+        }
     }
 
     fn network(&mut self, event: NetEvent) {
@@ -655,8 +696,18 @@ impl App {
             NetEvent::PeerConnected { peer_id, name } => {
                 if let RoomState::Active(room) = &mut self.view.room {
                     room.upsert_peer(peer_id.clone(), name.chars().take(24).collect());
-                    if self.minimized {
-                        self.pause(&peer_id, true);
+                    if let Some(peer) = room.peers.iter_mut().find(|p| p.id == peer_id) {
+                        if let Some(prefs) = self.peer_prefs.get(&peer_id) {
+                            peer.set_audio_volume(prefs.audio_volume);
+                            peer.audio_muted_by_me = prefs.audio_muted;
+                            peer.video_paused_by_me = prefs.video_paused_by_me;
+                        }
+                        if let Some(mixer) = &self.mixer {
+                            apply_gain(mixer, peer);
+                        }
+                        if self.minimized || peer.video_paused_by_me {
+                            self.pause(&peer_id, true);
+                        }
                     }
                 }
             }
@@ -691,10 +742,7 @@ impl App {
                             room.layout = LayoutMode::AutoGrid;
                         }
                         if !video_live || changed {
-                            self.feeds.remove(&peer_id);
-                            if video_live && !peer.video_paused_by_me && !self.minimized {
-                                self.control(NetCommand::RequestKeyframe { peer_id });
-                            }
+                            self.reset_feed(&peer_id);
                         }
                     }
                 }
@@ -817,15 +865,26 @@ impl App {
             self.network(event);
         }
         let mut changed = false;
-        let mut failure = None;
+        let mut failures = Vec::new();
         for (id, feed) in &mut self.feeds {
-            match feed.decoder.poll() {
-                Ok(frame) => changed |= feed.accept(frame),
-                Err(error) => failure = Some((id.clone(), error)),
+            match feed.poll() {
+                Ok(updated) => changed |= updated,
+                Err(error) => failures.push((id.clone(), error)),
             }
         }
-        if let Some((id, error)) = failure {
+        for (id, error) in failures {
             self.recover(id, error);
+            changed = true;
+        }
+        // Retry even on a static stream with no packets. Never queue retries
+        // behind a full channel or overtake a pending resume command.
+        if self.controls.is_empty() {
+            for (id, feed) in &mut self.feeds {
+                if feed.request_due(now) {
+                    feed.last_kf_request = Some(now);
+                    let _ = self.tx.try_send(NetCommand::RequestKeyframe { peer_id: id.clone() });
+                }
+            }
         }
         let mut wake = self.next_hotkey;
         if matches!(&self.view.room, RoomState::Active(room) if !room.peers.is_empty()) {
@@ -888,7 +947,7 @@ impl ApplicationHandler for App {
                     d.window.set_cursor(CursorIcon::from(edge));
                 }
             }
-            WindowEvent::CursorLeft => d.edge = None,
+            WindowEvent::CursorLeft { .. } => d.edge = None,
             WindowEvent::Resized(size) => {
                 let minimized = d.window.is_minimized().unwrap_or(false)
                     || size.width == 0 || size.height == 0;
@@ -955,4 +1014,22 @@ fn run() -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_feed_limits_requests_across_decoder_resets() {
+        let mut feed = Feed {
+            decoder: None, frame: None, preset: StreamPreset::P720Fps30, last_kf_request: None,
+        };
+        let now = Instant::now();
+        assert!(feed.request_due(now));
+        feed.last_kf_request = Some(now);
+        feed.reset();
+        assert!(!feed.request_due(now + Duration::from_millis(749)));
+        assert!(feed.request_due(now + Duration::from_millis(750)));
+    }
 }

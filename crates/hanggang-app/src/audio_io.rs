@@ -15,7 +15,7 @@ use hanggang_core::{
     protocol::AudioFramePacket,
 };
 use tokio::sync::mpsc;
-use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WasapiError, WaveFormat};
 
 const FRAMES: usize = 480;
 const SAMPLES: usize = FRAMES * 2;
@@ -58,7 +58,7 @@ impl Drop for Worker {
 }
 
 fn format() -> WaveFormat {
-    WaveFormat::new(32, 32, SampleType::Float, 48_000, 2, None)
+    WaveFormat::new(32, 32, &SampleType::Float, 48_000, 2, None)
 }
 
 pub struct GameAudioCapturer(Worker);
@@ -81,7 +81,12 @@ impl GameAudioCapturer {
                     continue;
                 }
                 while capture.get_next_packet_size()?.unwrap_or(0) > 0 && !stop.load(Ordering::Acquire) {
-                    capture.read_from_device_to_deque(&mut pending)?;
+                    let start = pending.len();
+                    let info = capture.read_from_device_to_deque(&mut pending)?;
+                    if info.flags.silent {
+                        // Preserve any partial block left by the preceding packet.
+                        pending.make_contiguous()[start..].fill(0);
+                    }
                     while pending.len() >= SAMPLES * 4 {
                         let block = &pending.make_contiguous()[..SAMPLES * 4];
                         for (dest, bytes) in pcm.iter_mut().zip(block.as_chunks::<4>().0) {
@@ -205,7 +210,11 @@ fn render(stop: &AtomicBool, tracks: Tracks) -> Result<()> {
     output.write_to_device(initial, &bytes, None)?;
     client.start_stream()?;
     while !stop.load(Ordering::Acquire) {
-        event.wait_for_event(100)?;
+        match event.wait_for_event(100) {
+            Ok(()) => {}
+            Err(WasapiError::EventTimeout) => continue,
+            Err(error) => return Err(error.into()),
+        }
         let frames = client.get_available_space_in_frames()? as usize;
         if frames == 0 {
             continue;

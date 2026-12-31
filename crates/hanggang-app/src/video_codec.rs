@@ -68,6 +68,20 @@ struct GpuBgraToNv12 {
     processor: ID3D11VideoProcessor,
 }
 
+// Presets are multiples of four. Keep both margins equal and chroma-aligned.
+fn aspect_fit((w, h): (u32, u32), dst_w: u32, dst_h: u32) -> RECT {
+    let scale = (f64::from(dst_w) / f64::from(w)).min(f64::from(dst_h) / f64::from(h));
+    let scaled = |n: u32| ((f64::from(n) * scale / 4.0).round() as u32).max(1) * 4;
+    let width = scaled(w);
+    let height = scaled(h);
+    let left = (dst_w - width) / 2;
+    let top = (dst_h - height) / 2;
+    RECT {
+        left: left as i32, top: top as i32,
+        right: (left + width) as i32, bottom: (top + height) as i32,
+    }
+}
+
 impl GpuBgraToNv12 {
     fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, source: (u32, u32),
            preset: StreamPreset) -> Result<Self> {
@@ -84,9 +98,13 @@ impl GpuBgraToNv12 {
             let enumerator = device.CreateVideoProcessorEnumerator(&desc)?;
             let processor = device.CreateVideoProcessor(&enumerator, 0)?;
             let src = RECT { left: 0, top: 0, right: source.0 as i32, bottom: source.1 as i32 };
-            let dst = RECT {
-                left: 0, top: 0, right: preset.width() as i32, bottom: preset.height() as i32,
+            let dst = aspect_fit(source, preset.width(), preset.height());
+            let black = D3D11_VIDEO_COLOR {
+                Anonymous: D3D11_VIDEO_COLOR_0 {
+                    RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0., G: 0., B: 0., A: 1. },
+                },
             };
+            context.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
             context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src));
             context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst));
             // Full-range RGB desktop -> BT.709 (matrix bit 2), nominal 16-235 (bits 4-5).
@@ -260,6 +278,7 @@ struct Transform {
     input_credit: usize,
     output_credit: usize,
     sync_pending: bool,
+    output_changed: bool,
     kind: Direction,
     preset: StreamPreset,
 }
@@ -322,7 +341,7 @@ impl Transform {
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(Self {
                 mft, activation: activation.clone(), manager, events, input_credit: 0,
-                output_credit: 0, sync_pending: false, kind, preset,
+                output_credit: 0, sync_pending: false, output_changed: false, kind, preset,
             })
         }
     }
@@ -409,6 +428,11 @@ impl Transform {
                     }
                     Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                         select_output(&self.mft, self.kind)?;
+                        self.output_changed = true;
+                        // The stream change consumed this METransformHaveOutput.
+                        if self.events.is_some() {
+                            return Ok(None);
+                        }
                     }
                     Err(err) => return Err(err.into()),
                 }
@@ -448,12 +472,38 @@ struct ParameterSets {
 }
 
 impl ParameterSets {
+    fn from_output(mft: &IMFTransform) -> Self {
+        let mut parameters = Self::default();
+        unsafe {
+            if let Ok(ty) = mft.GetOutputCurrentType(0) {
+                if let Ok(size) = ty.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) {
+                    let mut header = vec![0; size as usize];
+                    if ty.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut header, None).is_ok() {
+                        parameters.inspect(&header);
+                    }
+                }
+            }
+        }
+        parameters
+    }
+
     fn inspect(&mut self, data: &[u8]) -> (bool, bool, bool) {
+        // Compare the SPS independently of the Annex B start-code length.
+        fn body(unit: &[u8]) -> &[u8] {
+            unit.strip_prefix(&[0, 0, 0, 1]).unwrap_or(&unit[3..])
+        }
+
         let (mut idr, mut sps, mut pps) = (false, false, false);
         for (kind, unit) in nals(data) {
             match kind {
                 5 => idr = true,
-                7 => { self.sps = unit.to_vec(); sps = true; }
+                7 => {
+                    if !self.sps.is_empty() && !pps && body(&self.sps) != body(unit) {
+                        self.pps.clear();
+                    }
+                    self.sps = unit.to_vec();
+                    sps = true;
+                }
                 8 => { self.pps = unit.to_vec(); pps = true; }
                 _ => {}
             }
@@ -463,9 +513,16 @@ impl ParameterSets {
 
     fn packet(&mut self, data: &[u8]) -> (u8, Bytes) {
         let (idr, sps, pps) = self.inspect(data);
-        let mut flags = if idr { VideoFramePacket::KEYFRAME } else { 0 };
+        let recovery = idr && !self.sps.is_empty() && !self.pps.is_empty();
+        let flags = if recovery {
+            VideoFramePacket::KEYFRAME | VideoFramePacket::SPS_PPS
+        } else if !idr && sps && pps {
+            VideoFramePacket::SPS_PPS
+        } else {
+            0
+        };
         let mut payload = Vec::with_capacity(data.len());
-        if idr && !(sps && pps) && !self.sps.is_empty() && !self.pps.is_empty() {
+        if recovery && !(sps && pps) {
             // A partial header must still precede the IDR in SPS, PPS order.
             payload.extend_from_slice(&self.sps);
             payload.extend_from_slice(&self.pps);
@@ -474,12 +531,8 @@ impl ParameterSets {
                     payload.extend_from_slice(unit);
                 }
             }
-            flags |= VideoFramePacket::SPS_PPS;
         } else {
             payload.extend_from_slice(data);
-            if sps && pps {
-                flags |= VideoFramePacket::SPS_PPS;
-            }
         }
         (flags, payload.into())
     }
@@ -502,17 +555,7 @@ impl VideoEncoder {
     pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, preset: StreamPreset,
                cpu: bool) -> Result<Self> {
         let transform = Transform::open(device, preset, Direction::Encode, cpu)?;
-        let mut parameters = ParameterSets::default();
-        unsafe {
-            if let Ok(ty) = transform.mft.GetOutputCurrentType(0) {
-                if let Ok(size) = ty.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) {
-                    let mut header = vec![0; size as usize];
-                    if ty.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut header, None).is_ok() {
-                        parameters.inspect(&header);
-                    }
-                }
-            }
-        }
+        let parameters = ParameterSets::from_output(&transform.mft);
         Ok(Self {
             device: device.clone(), context: context.clone(), transform, parameters,
             scaler: None, staging: None, ready: VecDeque::new(), force: true, in_flight: 0, seq: 0,
@@ -521,6 +564,10 @@ impl VideoEncoder {
 
     pub fn request_keyframe(&mut self) {
         self.force = true;
+    }
+
+    pub fn needs_keyframe(&self) -> bool {
+        self.force
     }
 
     fn input(&mut self, texture: &ID3D11Texture2D) -> Result<IMFSample> {
@@ -577,7 +624,6 @@ impl VideoEncoder {
                 }
             }
             if self.transform.submit(&sample, timestamp_us)? {
-                self.force = false;
                 self.in_flight += 1;
             }
         }
@@ -590,11 +636,20 @@ impl VideoEncoder {
 
     pub fn poll(&mut self) -> Result<Option<VideoFramePacket>> {
         let preset = self.transform.preset;
-        while let Some(sample) = self.transform.output()? {
+        loop {
+            let sample = self.transform.output()?;
+            if std::mem::take(&mut self.transform.output_changed) {
+                self.parameters = ParameterSets::from_output(&self.transform.mft);
+                self.force = true;
+            }
+            let Some(sample) = sample else { break };
             self.in_flight = self.in_flight.saturating_sub(1);
             let time = unsafe { sample.GetSampleTime()? };
             let (flags, payload) = read_buffer(&sample, |bytes| Ok(self.parameters.packet(bytes)))?;
             ensure!(payload.len() <= MAX_VIDEO_PAYLOAD, "oversized access unit");
+            if flags & VideoFramePacket::KEYFRAME != 0 {
+                self.force = false;
+            }
             self.ready.push_back(VideoFramePacket {
                 width: preset.width() as u16, height: preset.height() as u16, flags,
                 seq: self.seq, timestamp_us: time.max(0) as u64 / 10, payload,
@@ -628,6 +683,10 @@ impl VideoDecoder {
             texture: nv12(device, preset, D3D11_BIND_SHADER_RESOURCE.0 as u32)?,
             pending: VecDeque::new(), next_seq: None,
         })
+    }
+
+    pub fn has_gap(&self, packet: &VideoFramePacket) -> bool {
+        !packet.is_keyframe() && self.next_seq.is_some_and(|seq| seq != packet.seq)
     }
 
     pub fn decode(&mut self, packet: &VideoFramePacket) -> Result<Option<DecodedFrame>> {
@@ -718,6 +777,32 @@ impl VideoDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aspect_fit_centers_on_even_coordinates() {
+        for (source, expected) in [
+            ((1920, 1080), (0, 0, 1280, 720)),
+            ((3440, 1440), (0, 92, 1280, 628)),
+            ((1080, 1920), (438, 0, 842, 720)),
+        ] {
+            let r = aspect_fit(source, 1280, 720);
+            assert_eq!((r.left, r.top, r.right, r.bottom), expected);
+        }
+    }
+
+    #[test]
+    fn idr_requires_a_complete_current_pair() {
+        let mut cache = ParameterSets::default();
+        let idr = [0, 0, 1, 0x65, 44];
+        assert_eq!(cache.packet(&idr).0, 0);
+        cache.inspect(&[0, 0, 1, 0x67, 22]);
+        assert_eq!(cache.packet(&idr).0, 0);
+        let (flags, bytes) = cache.packet(&[0, 0, 1, 0x68, 33, 0, 0, 1, 0x65, 44]);
+        assert_eq!(flags, VideoFramePacket::KEYFRAME | VideoFramePacket::SPS_PPS);
+        assert_eq!(nals(&bytes).map(|(kind, _)| kind).collect::<Vec<_>>(), [7, 8, 5]);
+        cache.inspect(&[0, 0, 1, 0x67, 99]);
+        assert_eq!(cache.packet(&idr).0, 0);
+    }
 
     #[test]
     fn idr_recovers_parameter_sets_and_preserves_prefixes() {

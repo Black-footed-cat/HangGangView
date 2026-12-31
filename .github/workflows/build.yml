@@ -25,8 +25,8 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Test hanggang-core
-        run: cargo test -p hanggang-core -- --nocapture
+      - name: Test workspace
+        run: cargo test --workspace -- --nocapture
 
       - name: Clippy check (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings

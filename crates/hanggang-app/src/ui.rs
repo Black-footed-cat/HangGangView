@@ -86,7 +86,7 @@ pub fn apply_theme(ctx: &Context, fonts: Vec<(&str, Vec<u8>)>) {
     v.popup_shadow = Default::default();
     v.override_text_color = Some(INK);
     v.selection.bg_fill = Color::from_gray(70);
-    v.selection.stroke = Stroke::new(1., INK);
+    v.selection.stroke = Stroke::new(1.0_f32, INK);
     for (widget, fill) in [
         (&mut v.widgets.noninteractive, PANEL), (&mut v.widgets.inactive, ELEV),
         (&mut v.widgets.hovered, HOVER), (&mut v.widgets.active, ACTIVE),
@@ -95,7 +95,7 @@ pub fn apply_theme(ctx: &Context, fonts: Vec<(&str, Vec<u8>)>) {
         widget.bg_fill = fill;
         widget.weak_bg_fill = fill;
         widget.bg_stroke = Stroke::NONE;
-        widget.fg_stroke = Stroke::new(1., INK);
+        widget.fg_stroke = Stroke::new(1.0_f32, INK);
         widget.corner_radius = 8.into();
         widget.expansion = 0.;
     }
@@ -188,7 +188,7 @@ fn titlebar(ui: &Ui, width: f32, view: &View, actions: &mut Vec<UiAction>) {
             p.rect_filled(area, 0, if i == 2 { Color::from_rgb(116, 38, 41) } else { HOVER });
         }
         let c = area.center();
-        let stroke = Stroke::new(1., if r.hovered() { INK } else { SECONDARY });
+        let stroke = Stroke::new(1.0_f32, if r.hovered() { INK } else { SECONDARY });
         let a = vec2(4.5, 4.5);
         let b = vec2(4.5, -4.5);
         match i {
@@ -245,7 +245,7 @@ fn lobby(ui: &mut Ui, screen: Rect, view: &mut View, actions: &mut Vec<UiAction>
 }
 
 fn speaker(p: &Painter, c: Pos2, muted: bool) {
-    let stroke = Stroke::new(1.2, if muted { SECONDARY } else { INK });
+    let stroke = Stroke::new(1.2_f32, if muted { SECONDARY } else { INK });
     p.add(egui::Shape::closed_line(vec![
         c + vec2(-6., -2.), c + vec2(-3., -2.), c + vec2(0., -5.),
         c + vec2(0., 5.), c + vec2(-3., 2.), c + vec2(-6., 2.),
@@ -257,6 +257,13 @@ fn speaker(p: &Painter, c: Pos2, muted: bool) {
     } else {
         p.add(egui::Shape::line(vec![c + vec2(3., -4.), c + vec2(5., 0.), c + vec2(3., 4.)], stroke));
     }
+}
+
+fn mute_button(ui: &Ui, area: Rect, peer: &RemotePeer, actions: &mut Vec<UiAction>) {
+    if surface(ui, area, ("mute", &peer.id), Color::TRANSPARENT).clicked() {
+        actions.push(UiAction::Mute(peer.id.clone()));
+    }
+    speaker(ui.painter(), area.center(), peer.audio_muted_by_me);
 }
 
 fn controls(ui: &Ui, tile: Rect, peer: &RemotePeer, focused: bool, actions: &mut Vec<UiAction>) {
@@ -273,11 +280,7 @@ fn controls(ui: &Ui, tile: Rect, peer: &RemotePeer, focused: bool, actions: &mut
     }
     let x = bar.right() - 157.;
     let y = bar.top() + 2.;
-    let mute = rect(x, y, 28., 28.);
-    if surface(ui, mute, ("mute", id), Color::TRANSPARENT).clicked() {
-        actions.push(UiAction::Mute(id.clone()));
-    }
-    speaker(p, mute.center(), peer.audio_muted_by_me);
+    mute_button(ui, rect(x, y, 28., 28.), peer, actions);
     let track = rect(x + 32., y + 4., 54., 20.);
     let slider = ui.interact(track, ui.id().with(("volume", id)), Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -286,8 +289,8 @@ fn controls(ui: &Ui, tile: Rect, peer: &RemotePeer, focused: bool, actions: &mut
         actions.push(UiAction::Gain(id.clone(), volume));
     }
     let knob = track.left_center() + vec2(track.width() * peer.audio_volume / 1.5, 0.);
-    p.line_segment([track.left_center(), track.right_center()], Stroke::new(2., MUTED));
-    p.line_segment([track.left_center(), knob], Stroke::new(2., SECONDARY));
+    p.line_segment([track.left_center(), track.right_center()], Stroke::new(2.0_f32, MUTED));
+    p.line_segment([track.left_center(), knob], Stroke::new(2.0_f32, SECONDARY));
     p.circle_filled(knob, 3., INK);
 
     let pause = rect(x + 94., y, 28., 28.);
@@ -296,7 +299,7 @@ fn controls(ui: &Ui, tile: Rect, peer: &RemotePeer, focused: bool, actions: &mut
     }
     for dx in [-2.5, 2.5] {
         let c = pause.center() + vec2(dx, 0.);
-        p.line_segment([c - vec2(0., 5.), c + vec2(0., 5.)], Stroke::new(1.8, INK));
+        p.line_segment([c - vec2(0., 5.), c + vec2(0., 5.)], Stroke::new(1.8_f32, INK));
     }
     let focus = rect(x + 125., y, 28., 28.);
     if surface(ui, focus, ("focus", id), Color::TRANSPARENT).clicked() {
@@ -311,7 +314,7 @@ fn controls(ui: &Ui, tile: Rect, peer: &RemotePeer, focused: bool, actions: &mut
                 let corner = c + vec2(dx * 5., dy * 5.);
                 p.add(egui::Shape::line(vec![
                     corner - vec2(dx * 4., 0.), corner, corner - vec2(0., dy * 4.),
-                ], Stroke::new(1.3, INK)));
+                ], Stroke::new(1.3_f32, INK)));
             }
         }
     }
@@ -386,11 +389,14 @@ fn stage(ui: &Ui, area: Rect, room: &ActiveRoom, picker: bool, out: &mut UiOutpu
     }
     for (i, peer) in room.peers.iter().filter(|p| p.video_paused_by_me).enumerate() {
         let chip = rect(area.center().x - 145., area.top() + 6. + 34. * i as f32, 290., 28.);
-        if surface(ui, chip, ("resume", &peer.id), PANEL).clicked() {
+        ui.painter().rect_filled(chip, 8, PANEL);
+        let resume = rect(chip.left(), chip.top(), chip.width() - 32., chip.height());
+        if surface(ui, resume, ("resume", &peer.id), Color::TRANSPARENT).clicked() {
             actions.push(UiAction::Pause(peer.id.clone()));
         }
-        label(ui.painter(), chip.center(), Align2::CENTER_CENTER,
-              &format!("일시정지된 화면: {} · 클릭하여 재개", short(&peer.name, 8)), 12., SECONDARY);
+        label(&ui.painter_at(resume), resume.center(), Align2::CENTER_CENTER,
+              &format!("{} · 일시정지됨 · 클릭하여 재개", short(&peer.name, 8)), 12., SECONDARY);
+        mute_button(ui, rect(chip.right() - 28., chip.top(), 28., 28.), peer, actions);
     }
 }
 

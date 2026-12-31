@@ -84,8 +84,8 @@ impl GameAudioCapturer {
                     capture.read_from_device_to_deque(&mut pending)?;
                     while pending.len() >= SAMPLES * 4 {
                         let block = &pending.make_contiguous()[..SAMPLES * 4];
-                        for (dest, bytes) in pcm.iter_mut().zip(block.chunks_exact(4)) {
-                            *dest = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        for (dest, bytes) in pcm.iter_mut().zip(block.as_chunks::<4>().0) {
+                            *dest = f32::from_le_bytes(*bytes);
                         }
                         pending.drain(..SAMPLES * 4);
                         let packet = AudioFramePacket {

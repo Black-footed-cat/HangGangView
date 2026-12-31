@@ -79,7 +79,7 @@ pub fn encode_stereo_i16(interleaved_lr: &[i16]) -> Vec<u8> {
     let mut encoded = Vec::with_capacity(frames + 7);
     let mut left = Channel::start(samples, &mut encoded);
     let mut right = Channel::start(&samples[1..], &mut encoded);
-    for pair in samples[2..].chunks_exact(2) {
+    for pair in samples[2..].as_chunks::<2>().0 {
         encoded.push(left.encode(pair[0]) | (right.encode(pair[1]) << 4));
     }
     encoded

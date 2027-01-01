@@ -5,14 +5,17 @@ use std::{collections::HashMap, mem::{size_of, size_of_val}, ptr, slice};
 use anyhow::{ensure, Context, Result};
 use egui::{epaint::Primitive, ClippedPrimitive, ImageData, TextureId, TexturesDelta};
 use hanggang_core::domain::TileRect;
+#[cfg(test)]
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
 use windows::{
     core::{s, Interface, PCSTR},
     Win32::{
         Foundation::{HMODULE, HWND, RECT},
         Graphics::{
             Direct3D::{
-                Fxc::D3DCompile, ID3DBlob, D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE,
-                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+                Fxc::D3DCompile, ID3DBlob, D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE,
+                D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             },
             Direct3D10::ID3D10Multithread,
             Direct3D11::*,
@@ -94,12 +97,14 @@ impl Program {
     }
 }
 
-fn create_device(flags: D3D11_CREATE_DEVICE_FLAG) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+fn create_device(driver: D3D_DRIVER_TYPE, flags: D3D11_CREATE_DEVICE_FLAG)
+    -> Result<(ID3D11Device, ID3D11DeviceContext)>
+{
     let mut device = None;
     let mut context = None;
     unsafe {
         D3D11CreateDevice(
-            None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, None, D3D11_SDK_VERSION,
+            None, driver, HMODULE::default(), flags, None, D3D11_SDK_VERSION,
             Some(&mut device), None, Some(&mut context),
         )?;
         let device = device.context("D3D11 device")?;
@@ -148,9 +153,13 @@ fn nv12_planes(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Result<Plane
 }
 
 pub struct D3dRenderer {
+    pipeline: Pipeline,
+    chain: IDXGISwapChain1,
+}
+
+struct Pipeline {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    chain: IDXGISwapChain1,
     target: Option<ID3D11RenderTargetView>,
     dimensions: (u32, u32),
     raster: ID3D11RasterizerState,
@@ -167,8 +176,9 @@ pub struct D3dRenderer {
 impl D3dRenderer {
     pub fn new(hwnd: isize, width: u32, height: u32) -> Result<Self> {
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        let (device, context) = create_device(flags | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
-            .or_else(|_| create_device(flags))?;
+        let (device, context) = create_device(
+            D3D_DRIVER_TYPE_HARDWARE, flags | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        ).or_else(|_| create_device(D3D_DRIVER_TYPE_HARDWARE, flags))?;
         let hwnd = HWND(hwnd as _);
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width, Height: height, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -177,13 +187,61 @@ impl D3dRenderer {
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             ..Default::default()
         };
-        let mut raster = None;
-        let mut sampler = None;
-        let mut blend = None;
         let chain = unsafe {
             let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
             let chain = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?;
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
+            chain
+        };
+        let pipeline = Pipeline::new(device, context, (width, height))?;
+        Ok(Self { pipeline, chain })
+    }
+
+    pub fn device(&self) -> &ID3D11Device { &self.pipeline.device }
+    pub fn context(&self) -> &ID3D11DeviceContext { &self.pipeline.context }
+
+    pub fn release_tiles(&mut self) {
+        self.pipeline.planes.clear();
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        if width == 0 || height == 0 || self.pipeline.dimensions == (width, height) {
+            return Ok(());
+        }
+        unsafe {
+            self.pipeline.context.OMSetRenderTargets(None, None);
+            self.pipeline.target = None;
+            self.chain.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+        }
+        self.pipeline.dimensions = (width, height);
+        Ok(())
+    }
+
+    pub fn draw_video_tiles(&mut self, tiles: &[(TileRect, &ID3D11Texture2D)], scale_factor: f32)
+        -> Result<()>
+    {
+        if self.pipeline.target.is_none() {
+            let back: ID3D11Texture2D = unsafe { self.chain.GetBuffer(0)? };
+            self.pipeline.set_target(&back)?;
+        }
+        self.pipeline.draw_video_tiles(tiles, scale_factor)
+    }
+
+    pub fn render_egui(&mut self, meshes: &[ClippedPrimitive], delta: TexturesDelta, scale: f32)
+        -> Result<()>
+    {
+        self.pipeline.render_egui(meshes, delta, scale)?;
+        unsafe { self.chain.Present(1, DXGI_PRESENT(0)).ok()? };
+        Ok(())
+    }
+}
+
+impl Pipeline {
+    fn new(device: ID3D11Device, context: ID3D11DeviceContext, dimensions: (u32, u32)) -> Result<Self> {
+        let mut raster = None;
+        let mut sampler = None;
+        let mut blend = None;
+        unsafe {
             device.CreateRasterizerState(&D3D11_RASTERIZER_DESC {
                 FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE,
                 ScissorEnable: true.into(), DepthClipEnable: true.into(),
@@ -206,49 +264,29 @@ impl D3dRenderer {
             device.CreateBlendState(&D3D11_BLEND_DESC {
                 RenderTarget: [rt; 8], ..Default::default()
             }, Some(&mut blend))?;
-            chain
-        };
+        }
         let tile = Program::new(&device, &compile(s!("tileVS"), s!("vs_5_0"))?, s!("tilePS"))?;
         let gui = Gui::new(&device)?;
         Ok(Self {
-            device, context, chain, target: None, dimensions: (width, height),
+            device, context, target: None, dimensions,
             sampler: sampler.context("sampler")?, raster: raster.context("rasterizer")?,
             blend: blend.context("blend")?, tile, tile_geometry: DynamicBuffer::default(),
             last_geometry: [0.; 4], gui, planes: HashMap::new(),
         })
     }
 
-    pub fn device(&self) -> &ID3D11Device { &self.device }
-    pub fn context(&self) -> &ID3D11DeviceContext { &self.context }
-
-    pub fn release_tiles(&mut self) {
-        self.planes.clear();
-    }
-
-    pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        if width == 0 || height == 0 || self.dimensions == (width, height) {
-            return Ok(());
-        }
-        unsafe {
-            self.context.OMSetRenderTargets(None, None);
-            self.target = None;
-            self.chain.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
-        }
-        self.dimensions = (width, height);
+    fn set_target(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
+        unsafe { self.device.CreateRenderTargetView(texture, None, Some(&mut self.target))? };
         Ok(())
     }
 
-    pub fn draw_video_tiles(&mut self, tiles: &[(TileRect, &ID3D11Texture2D)], scale_factor: f32)
+    fn draw_video_tiles(&mut self, tiles: &[(TileRect, &ID3D11Texture2D)], scale_factor: f32)
         -> Result<()>
     {
         let ctx = &self.context;
         let (width, height) = self.dimensions;
         self.planes.retain(|key, _| tiles.iter().any(|(_, t)| t.as_raw() as usize == *key));
         unsafe {
-            if self.target.is_none() {
-                let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
-                self.device.CreateRenderTargetView(&back, None, Some(&mut self.target))?;
-            }
             ctx.OMSetRenderTargets(Some(std::slice::from_ref(&self.target)), None);
             ctx.ClearRenderTargetView(
                 self.target.as_ref().context("backbuffer")?,
@@ -290,12 +328,10 @@ impl D3dRenderer {
         Ok(())
     }
 
-    pub fn render_egui(&mut self, meshes: &[ClippedPrimitive], delta: TexturesDelta, scale: f32)
+    fn render_egui(&mut self, meshes: &[ClippedPrimitive], delta: TexturesDelta, scale: f32)
         -> Result<()>
     {
-        self.gui.paint(&self.device, &self.context, self.dimensions, meshes, delta, scale)?;
-        unsafe { self.chain.Present(1, DXGI_PRESENT(0)).ok()? };
-        Ok(())
+        self.gui.paint(&self.device, &self.context, self.dimensions, meshes, delta, scale)
     }
 }
 
@@ -462,6 +498,193 @@ impl Gui {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(crate) struct OffscreenRenderer {
+    pipeline: Pipeline,
+    color: ID3D11Texture2D,
+    staging: ID3D11Texture2D,
+}
+
+#[cfg(test)]
+impl OffscreenRenderer {
+    pub(crate) fn new(width: u32, height: u32) -> Result<Self> {
+        let (device, context) = create_device(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT)
+            .context("creating D3D11 WARP device")?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width, Height: height, ArraySize: 1, MipLevels: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, ..Default::default()
+        };
+        let readback = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..desc
+        };
+        let mut color = None;
+        let mut staging = None;
+        unsafe {
+            device.CreateTexture2D(&desc, None, Some(&mut color))?;
+            device.CreateTexture2D(&readback, None, Some(&mut staging))?;
+        }
+        let color = color.context("offscreen texture")?;
+        let mut pipeline = Pipeline::new(device, context, (width, height))?;
+        pipeline.set_target(&color)?;
+        Ok(Self { pipeline, color, staging: staging.context("readback texture")? })
+    }
+
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        self.pipeline.dimensions
+    }
+
+    pub(crate) fn make_demo_nv12(&self, width: u32, height: u32, variant: u8)
+        -> Result<ID3D11Texture2D>
+    {
+        ensure!(width > 0 && height > 0 && width.is_multiple_of(2) && height.is_multiple_of(2),
+                "NV12 requires positive even dimensions");
+        let stride = width as usize;
+        let size = stride * height as usize;
+        let mut pixels = vec![0u8; size + size / 2];
+        let (luma, chroma) = pixels.split_at_mut(size);
+        // Limited-range BT.709. Each interleaved UV pair covers a 2x2 luma block.
+        for row in (0..height as usize).step_by(2) {
+            for col in (0..stride).step_by(2) {
+                let (mut cb, mut cr) = (0., 0.);
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let x = (col + dx) as f32 / width as f32;
+                        let y = (row + dy) as f32 / height as f32;
+                        let [r, g, b] = demo_rgb(x, y, variant);
+                        let value = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        luma[(row + dy) * stride + col + dx] = (16. + value * (219. / 255.)).round() as u8;
+                        cb += (b - value) / 1.8556;
+                        cr += (r - value) / 1.5748;
+                    }
+                }
+                let offset = (row / 2) * stride + col;
+                let encode = |v: f32| (128. + v * (224. / (4. * 255.))).round() as u8;
+                chroma[offset] = encode(cb);
+                chroma[offset + 1] = encode(cr);
+            }
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width, Height: height, ArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(), SysMemPitch: width, SysMemSlicePitch: 0,
+        };
+        let mut texture = None;
+        unsafe { self.pipeline.device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }
+            .context("creating WARP NV12 shader resource")?;
+        texture.context("demo NV12 texture")
+    }
+
+    pub(crate) fn render_rgba(&mut self, tiles: &[(TileRect, &ID3D11Texture2D)],
+                             meshes: &[ClippedPrimitive], delta: TexturesDelta, scale: f32)
+        -> Result<Vec<u8>>
+    {
+        self.pipeline.draw_video_tiles(tiles, scale)?;
+        // The desktop skips unsupported frames. A snapshot must include every requested tile.
+        ensure!(self.pipeline.planes.values().all(|views| views.is_ok()), "WARP failed to bind NV12 planes");
+        self.pipeline.render_egui(meshes, delta, scale)?;
+
+        let (width, height) = self.dimensions();
+        let stride = width as usize * 4;
+        let mut rgba = vec![0u8; stride * height as usize];
+        let ctx = &self.pipeline.context;
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            ctx.CopyResource(&self.staging, &self.color);
+            ctx.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            // RowPitch includes driver padding. Copy only the visible BGRA pixels.
+            for (y, row) in rgba.chunks_exact_mut(stride).enumerate() {
+                let src = map.pData.cast::<u8>().add(y * map.RowPitch as usize);
+                ptr::copy_nonoverlapping(src, row.as_mut_ptr(), stride);
+            }
+            ctx.Unmap(&self.staging, 0);
+        }
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+            pixel[3] = 255;
+        }
+        Ok(rgba)
+    }
+}
+
+// Deterministic source frames, before encoding. All scaling, masking and HUD
+// compositing are left to the regular video and GUI shaders.
+#[cfg(test)]
+fn demo_rgb(x: f32, y: f32, variant: u8) -> [f32; 3] {
+    let dx = x - 0.5;
+    let dy = y - 0.5;
+    let vignette = 1. - 1.25 * (dx * dx + dy * dy);
+    let glow = |u: f32, v: f32| 1. / (1. + u * u + v * v);
+    let rgb = match variant {
+        0 => {
+            // Customs: mist behind a corrugated warehouse, twin stacks and a pipe bridge.
+            let mist = 64. * glow((x - 0.64) * 3., (y - 0.53) * 4.);
+            let stack = ((x - 0.62).abs() < 0.012 && y > 0.13)
+                || ((x - 0.68).abs() < 0.009 && y > 0.21);
+            let bridge = x > 0.4 && ((0.46..0.49).contains(&y)
+                || (y > 0.49 && (x * 8.).fract() < 0.06));
+            if y > 0.69 {
+                let road = mist * 0.55 + 15. * glow((x - 0.56) * 8., (y - 0.75) * 5.);
+                [15. + road, 19. + road, 17. + road]
+            } else if x < 0.44 && y > 0.24 + (x - 0.2).abs() * 0.65 {
+                let rib = (x * 90.).fract() * 6.;
+                if (0.42..0.47).contains(&y) && (x * 26.).fract() < 0.8 {
+                    [85., 81., 56.]
+                } else {
+                    [25. + rib, 31. + rib, 26. + rib]
+                }
+            } else if stack || bridge || (x > 0.77 && y > 0.37) {
+                [29., 35., 33.]
+            } else {
+                [49. + mist, 62. + mist, 66. + mist * 0.55]
+            }
+        }
+        1 => {
+            // Streets: stepped apartment blocks, amber windows and wet asphalt.
+            let block = (x * 9.).floor();
+            let roof = 0.54 - dx.abs() * 0.86 + 0.055 * (block * 4.).sin();
+            let lamp = glow((x - 0.53) * 14., (y - 0.63) * 7.);
+            if y > 0.68 {
+                let reflection = 88. * glow((x - 0.53) * 24., (y - 0.68) * 5.);
+                [24. + reflection, 32. + reflection * 0.54, 44. + reflection * 0.2]
+            } else if y > roof {
+                let u = x * 36.;
+                let v = (y - roof) * 14.;
+                let lit = (u.floor() * 31. + v.floor() * 13.).sin() > 0.65;
+                if lit && (0.25..0.7).contains(&u.fract()) && (0.3..0.81).contains(&v.fract()) {
+                    [205., 143., 74.]
+                } else {
+                    [22. + 164. * lamp, 29. + 83. * lamp, 44. + 24. * lamp]
+                }
+            } else {
+                [46. + 169. * y, 68. + 76. * y, 108. + 28. * y]
+            }
+        }
+        _ => {
+            // Labs: a steel corridor with recessed lights and repeating door frames.
+            let depth = (dx.abs() * 1.4).max(dy.abs()).max(0.08);
+            let panel = (1. / depth).fract();
+            let light = glow(dx * 6., dy * 4.);
+            let steel = if depth <= 0.08 {
+                18. + 66. * light
+            } else if dy < 0. && dx.abs() < depth * 0.34 && panel < 0.26 {
+                205.
+            } else if panel < 0.09 || (dy / depth - 0.4).abs() < 0.05 {
+                14.
+            } else {
+                24. + 24. * panel + 54. * light
+            };
+            [steel * 0.71, steel * 0.91, steel * 1.09]
+        }
+    };
+    rgb.map(|c| c * vignette)
 }
 
 #[cfg(test)]

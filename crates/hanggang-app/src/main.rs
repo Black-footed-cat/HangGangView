@@ -280,6 +280,27 @@ impl Feed {
     }
 }
 
+fn load_fonts() -> Vec<(&'static str, Vec<u8>)> {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    let font_dir = PathBuf::from(windir).join("Fonts");
+    let mut fonts = Vec::new();
+    for (name, file) in [
+        ("Segoe UI", "segoeui.ttf"),
+        ("Consolas", "consola.ttf"),
+        ("Malgun Gothic Bold", "malgunbd.ttf"),
+        ("Malgun Gothic", "malgun.ttf"),
+    ] {
+        match fs::read(font_dir.join(file)) {
+            Ok(data) => fonts.push((name, data)),
+            Err(error) if file == "malgun.ttf" => {
+                tracing::warn!(%error, "malgun.ttf unavailable, using fallback fonts");
+            }
+            Err(_) => {}
+        }
+    }
+    fonts
+}
+
 struct Desktop {
     renderer: D3dRenderer,
     input: egui_winit::State,
@@ -304,24 +325,7 @@ impl Desktop {
         let size = window.inner_size();
         let renderer = D3dRenderer::new(hwnd, size.width, size.height)?;
         let ctx = egui::Context::default();
-        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
-        let font_dir = PathBuf::from(windir).join("Fonts");
-        let mut fonts = Vec::new();
-        for (name, file) in [
-            ("Segoe UI", "segoeui.ttf"),
-            ("Consolas", "consola.ttf"),
-            ("Malgun Gothic Bold", "malgunbd.ttf"),
-            ("Malgun Gothic", "malgun.ttf"),
-        ] {
-            match fs::read(font_dir.join(file)) {
-                Ok(data) => fonts.push((name, data)),
-                Err(error) if file == "malgun.ttf" => {
-                    tracing::warn!(%error, "malgun.ttf unavailable, using fallback fonts");
-                }
-                Err(_) => {}
-            }
-        }
-        ui::apply_theme(&ctx, fonts);
+        ui::apply_theme(&ctx, load_fonts());
         let input = egui_winit::State::new(
             ctx, ViewportId::ROOT, &window, Some(window.scale_factor() as f32),
             Some(winit::window::Theme::Dark), Some(8192),
@@ -1220,6 +1224,157 @@ fn run() -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod snapshots {
+    use super::*;
+    use crate::renderer::OffscreenRenderer;
+    use egui::{pos2, vec2, Event, Pos2, RawInput, Rect};
+    use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+    // Cargo starts binary unit tests in the package directory, but the
+    // artifact uploader reads from the workspace target directory.
+    fn snapshot_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots")
+    }
+
+    fn snapshot_context() -> Result<egui::Context> {
+        let fonts = load_fonts();
+        for (name, bytes) in &fonts {
+            println!("Loaded {name} ({} bytes)", bytes.len());
+        }
+        for required in ["Malgun Gothic", "Malgun Gothic Bold", "Consolas"] {
+            ensure!(fonts.iter().any(|(name, data)| *name == required && !data.is_empty()),
+                    "Missing Windows font {required}");
+        }
+        let ctx = egui::Context::default();
+        ui::apply_theme(&ctx, fonts);
+        Ok(ctx)
+    }
+
+    fn capture(ctx: &egui::Context, renderer: &mut OffscreenRenderer, view: &mut View,
+               pointer_pos: Option<Pos2>, tiles: &[(PeerId, ID3D11Texture2D)], path: &str) -> Result<()> {
+        let (width, height) = renderer.dimensions();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32));
+        let mut rgba = Vec::new();
+        // Settle layout and upload the atlas before hit-testing the final frame.
+        // Explicitly clear the previous capture's pointer, including after the HUD.
+        for pointer in [None, pointer_pos] {
+            let input = RawInput {
+                screen_rect: Some(screen),
+                events: vec![pointer.map_or(Event::PointerGone, Event::PointerMoved)],
+                ..Default::default()
+            };
+            let mut out = ui::UiOutput::default();
+            let frame = ctx.run(input, |ctx| out = ui::show(ctx, view));
+            let meshes = ctx.tessellate(frame.shapes, frame.pixels_per_point);
+            ensure!(out.video_tiles.len() == view.ready_video_peers.len(), "unexpected tile count in {path}");
+            let mut video = Vec::with_capacity(out.video_tiles.len());
+            for tile in out.video_tiles {
+                let (_, texture) = tiles.iter().find(|(id, _)| *id == tile.peer_id)
+                    .context("missing snapshot texture")?;
+                video.push((tile.rect, texture));
+            }
+            rgba = renderer.render_rgba(&video, &meshes, frame.textures_delta, frame.pixels_per_point)?;
+        }
+        let file = fs::File::create(snapshot_dir().join(path))?;
+        let mut encoder = png::Encoder::new(file, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&rgba)?;
+        writer.finish()?;
+        println!("Wrote {path} ({width}x{height})");
+        Ok(())
+    }
+
+    fn lobby() -> View {
+        View {
+            config: Config { nickname: "병인".into(), ..Default::default() },
+            ..Default::default()
+        }
+    }
+
+    fn room(live: bool, dock_mode: DockMode) -> View {
+        let window = |pid: u32, title: &str, exe: &str| CaptureTarget {
+            hwnd: pid as isize, pid, title: title.into(), exe_name: exe.into(),
+            is_game_priority: pid == 1,
+        };
+        let windows = vec![
+            window(1, "EscapeFromTarkov", "EscapeFromTarkov.exe"),
+            window(2, "Discord", "Discord.exe"),
+            window(3, "Tarkov Map", "msedge.exe"),
+        ];
+        let mut view = View {
+            live, dock_mode, copied: !live, selected: windows.first().cloned(), windows,
+            ..lobby()
+        };
+        let mut peers = Vec::new();
+        for (name, rtt, gain) in [("민수", 11, 0.8), ("지훈", 15, 1.0), ("현우", 22, 0.45)] {
+            if !live && peers.len() == 2 {
+                break;
+            }
+            let mut peer = RemotePeer::new(PeerId(name.into()), name.into());
+            peer.rtt_ms = rtt;
+            peer.direct_p2p = true;
+            if live {
+                peer.video_live = true;
+                peer.audio_live = true;
+                peer.width = view.config.preset.width();
+                peer.height = view.config.preset.height();
+                peer.fps = view.config.preset.fps() as f32;
+                peer.set_audio_volume(gain);
+                peer.video_paused_by_me = dock_mode == DockMode::Mixer && peers.len() == 2;
+                if !peer.video_paused_by_me {
+                    view.ready_video_peers.insert(peer.id.clone());
+                }
+            }
+            peers.push(peer);
+        }
+        view.room = RoomState::Active(ActiveRoom {
+            is_host: true, ticket: "HGV1-snapshot".into(), self_id: PeerId("host".into()),
+            self_name: view.config.nickname.clone(), peers, layout: LayoutMode::AutoGrid,
+        });
+        view
+    }
+
+    fn demo_tiles(renderer: &OffscreenRenderer, view: &View) -> Result<Vec<(PeerId, ID3D11Texture2D)>> {
+        let RoomState::Active(room) = &view.room else { bail!("expected a live room") };
+        room.peers.iter().enumerate().map(|(i, peer)| {
+            let texture = renderer.make_demo_nv12(peer.width, peer.height, i as u8)?;
+            Ok((peer.id.clone(), texture))
+        }).collect()
+    }
+
+    #[test]
+    #[ignore = "manual Windows D3D11 WARP snapshots"]
+    fn render_ui_snapshots() -> Result<()> {
+        fs::create_dir_all(snapshot_dir())?;
+        let ctx = snapshot_context()?;
+        let mut renderer = OffscreenRenderer::new(1180, 720)?;
+        let mut view = lobby();
+        capture(&ctx, &mut renderer, &mut view, None, &[], "01-lobby-host.png")?;
+        view.lobby_join_mode = true;
+        view.ticket = "HGV1-K8RW-7M4P-D6JQ".into();
+        capture(&ctx, &mut renderer, &mut view, None, &[], "02-lobby-join.png")?;
+
+        let mut empty = room(false, DockMode::Share);
+        capture(&ctx, &mut renderer, &mut empty, None, &[], "03-empty-room.png")?;
+        let mut live = room(true, DockMode::Share);
+        let tiles = demo_tiles(&renderer, &live)?;
+        capture(&ctx, &mut renderer, &mut live, Some(pos2(300., 200.)), &tiles, "04-live-3peers.png")?;
+        let mut picker = room(true, DockMode::Source { start_after_select: false });
+        capture(&ctx, &mut renderer, &mut picker, None, &tiles, "05-source-picker.png")?;
+        let mut mixer = room(true, DockMode::Mixer);
+        capture(&ctx, &mut renderer, &mut mixer, None, &tiles, "06-mixer-dock.png")?;
+
+        // Both the atlas and NV12 resources belong to the original device.
+        let compact_ctx = snapshot_context()?;
+        let mut compact = OffscreenRenderer::new(660, 440)?;
+        let compact_tiles = demo_tiles(&compact, &live)?;
+        capture(&compact_ctx, &mut compact, &mut live, None, &compact_tiles, "07-compact-660x440.png")
+    }
 }
 
 #[cfg(test)]

@@ -53,6 +53,17 @@ fn exe_name(pid: u32) -> Option<String> {
     }
 }
 
+// Picker prefixes are deliberately broader than the names allowed to start capture.
+pub fn is_auto_share_game_exe(exe_name: &str) -> bool {
+    let name = exe_name.to_ascii_lowercase();
+    matches!(
+        name.strip_suffix(".exe").unwrap_or(&name),
+        "escapefromtarkov" | "escapefromtarkov_be" | "cs2" | "valorant-win64-shipping"
+        | "r5apex" | "tslgame" | "eldenring" | "overwatch" | "helldivers2" | "cod"
+        | "bf2042" | "bf6" | "arena_breakout_infinite"
+    )
+}
+
 pub fn enumerate_windows(exclude_hwnd: isize) -> Vec<CaptureTarget> {
     struct Search {
         exclude: isize,
@@ -218,5 +229,19 @@ impl Drop for WgcCapturer {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_auto_share_game_exe;
+
+    #[test]
+    fn auto_share_matches_exact_game_stems_only() {
+        assert!(!is_auto_share_game_exe("Code.exe"));
+        assert!(!is_auto_share_game_exe("CODLauncher.exe"));
+        assert!(!is_auto_share_game_exe("cs2.exe.exe"));
+        assert!(is_auto_share_game_exe("EscapeFromTarkov.exe"));
+        assert!(is_auto_share_game_exe("CoD.EXE"));
     }
 }

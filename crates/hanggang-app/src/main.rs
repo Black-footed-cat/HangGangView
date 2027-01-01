@@ -11,6 +11,7 @@ mod windows_capture;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -36,25 +37,29 @@ use windows::Win32::{
 };
 use winit::{
     application::ApplicationHandler,
-    dpi::{LogicalSize, PhysicalPosition},
+    dpi::LogicalSize,
     event::{ElementState, MouseButton, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    window::{CursorIcon, ResizeDirection, Window, WindowAttributes, WindowId},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    window::{ResizeDirection, Window, WindowAttributes, WindowId},
 };
 
 use audio_io::{GameAudioCapturer, SquadAudioMixer};
 use config::Config;
 use renderer::D3dRenderer;
-use ui::{UiAction, View};
+use ui::{DockMode, UiAction, View};
 use video_codec::{DecodedFrame, MediaFoundation, VideoDecoder, VideoEncoder};
-use windows_capture::{enumerate_windows, valid_target, CaptureTarget, WgcCapturer};
+use windows_capture::{enumerate_windows, is_auto_share_game_exe, valid_target, CaptureTarget, WgcCapturer};
 
 const KEYFRAME_RETRY: Duration = Duration::from_millis(750);
-const HOTKEY_INTERVAL: Duration = Duration::from_millis(40);
+const HOTKEY_INTERVAL: Duration = Duration::from_millis(25);
+const LOBBY_INTERVAL: Duration = Duration::from_millis(250);
+const VIDEO_INTERVAL: Duration = Duration::from_millis(5);
+const VIDEO_ACTIVITY: Duration = Duration::from_millis(250);
 
 struct CaptureWorker {
     stop: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
+    encoding: Arc<AtomicBool>,
     thread: Option<JoinHandle<Result<()>>>,
 }
 
@@ -63,8 +68,10 @@ impl CaptureWorker {
              tx: mpsc::Sender<NetCommand>) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let keyframe = Arc::new(AtomicBool::new(true));
+        let encoding = Arc::new(AtomicBool::new(false));
         let pump = CapturePump {
-            stop: stop.clone(), keyframe: keyframe.clone(), target, preset, tx,
+            stop: stop.clone(), keyframe: keyframe.clone(), encoding: encoding.clone(),
+            target, preset, tx,
             device: renderer.device().clone(), context: renderer.context().clone(),
         };
         let thread = thread::Builder::new().name("wgc-h264".into()).spawn(move || {
@@ -73,7 +80,7 @@ impl CaptureWorker {
             unsafe { RoUninitialize() };
             result
         })?;
-        Ok(Self { stop, keyframe, thread: Some(thread) })
+        Ok(Self { stop, keyframe, encoding, thread: Some(thread) })
     }
 
     fn finished(&self) -> bool {
@@ -99,6 +106,7 @@ impl Drop for CaptureWorker {
 struct CapturePump {
     stop: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
+    encoding: Arc<AtomicBool>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     target: CaptureTarget,
@@ -142,12 +150,14 @@ impl CapturePump {
                 if fresh {
                     last = frame;
                 }
-                match &last {
-                    Some(frame) if fresh || encoder.needs_keyframe() => {
-                        let stamp = start.elapsed().as_micros() as u64;
-                        encoder.encode(&frame.texture, frame.width, frame.height, stamp)
-                    }
-                    _ => encoder.poll(),
+                // A capture session can stay open on a static window indefinitely.
+                let input = last.as_ref().filter(|_| fresh || encoder.needs_keyframe());
+                self.encoding.store(input.is_some() || encoder.output_pending(), Ordering::Relaxed);
+                if let Some(frame) = input {
+                    let stamp = start.elapsed().as_micros() as u64;
+                    encoder.encode(&frame.texture, frame.width, frame.height, stamp)
+                } else {
+                    encoder.poll()
                 }
             };
             match result {
@@ -190,22 +200,41 @@ struct Feed {
     frame: Option<DecodedFrame>,
     preset: StreamPreset,
     last_kf_request: Option<Instant>,
+    last_packet: Option<Instant>,
+    delivered: VecDeque<Instant>,
+    updated: bool,
 }
 
 impl Feed {
-    fn accept(&mut self, frame: Option<DecodedFrame>) -> bool {
+    fn new(preset: StreamPreset) -> Self {
+        Self {
+            decoder: None, frame: None, preset, last_kf_request: None, last_packet: None,
+            delivered: VecDeque::new(), updated: false,
+        }
+    }
+
+    fn accept(&mut self, frame: Option<DecodedFrame>) {
         if let Some(decoded) = frame {
             self.frame = Some(decoded);
-            true
-        } else {
-            false
+            self.delivered.push_back(Instant::now());
+            self.updated = true;
         }
+    }
+
+    fn delivered_fps(&mut self, now: Instant) -> f32 {
+        while self.delivered.front().is_some_and(|&t| now.duration_since(t) >= Duration::from_secs(1)) {
+            self.delivered.pop_front();
+        }
+        self.delivered.len() as f32
     }
 
     fn reset(&mut self) {
         // Preserve the retry deadline even when consecutive IDRs fail.
         self.decoder = None;
         self.frame = None;
+        self.last_packet = None;
+        self.delivered.clear();
+        self.updated = false;
     }
 
     fn request_due(&self, now: Instant) -> bool {
@@ -213,15 +242,16 @@ impl Feed {
             && self.last_kf_request.is_none_or(|last| now.duration_since(last) >= KEYFRAME_RETRY)
     }
 
-    fn receive(&mut self, renderer: &D3dRenderer, packet: &VideoFramePacket, cpu: bool) -> Result<bool> {
+    fn receive(&mut self, renderer: &D3dRenderer, packet: &VideoFramePacket, cpu: bool) -> Result<()> {
         if self.preset.width() != u32::from(packet.width)
             || self.preset.height() != u32::from(packet.height)
         {
-            return Ok(false);
+            return Ok(());
         }
+        self.last_packet = Some(Instant::now());
         let decoder = match self.decoder {
             Some(ref mut decoder) => decoder,
-            None if !packet.is_keyframe() => return Ok(false),
+            None if !packet.is_keyframe() => return Ok(()),
             None => self.decoder.insert(VideoDecoder::new(
                 renderer.device(), renderer.context(), self.preset, cpu,
             )?),
@@ -229,16 +259,24 @@ impl Feed {
         if decoder.has_gap(packet) {
             // Packet loss requires a fresh IDR, but says nothing about GPU health.
             self.reset();
-            return Ok(true);
+            return Ok(());
         }
         let frame = decoder.decode(packet)?;
-        Ok(self.accept(frame))
+        self.accept(frame);
+        Ok(())
     }
 
-    fn poll(&mut self) -> Result<bool> {
-        let Some(decoder) = &mut self.decoder else { return Ok(false) };
-        let frame = decoder.poll()?;
-        Ok(self.accept(frame))
+    fn poll(&mut self) -> Result<()> {
+        if let Some(decoder) = &mut self.decoder {
+            let frame = decoder.poll()?;
+            self.accept(frame);
+        }
+        Ok(())
+    }
+
+    fn recover(&mut self, error: anyhow::Error) {
+        tracing::warn!(%error, "recovering remote video with software decoding");
+        self.reset();
     }
 }
 
@@ -247,7 +285,7 @@ struct Desktop {
     input: egui_winit::State,
     window: Window,
     hwnd: isize,
-    edge: Option<ResizeDirection>,
+    last_cursor: Option<(f64, f64)>,
     repaint: Option<Instant>,
 }
 
@@ -266,29 +304,53 @@ impl Desktop {
         let size = window.inner_size();
         let renderer = D3dRenderer::new(hwnd, size.width, size.height)?;
         let ctx = egui::Context::default();
-        let fonts = [
-            ("Segoe UI", r"C:\Windows\Fonts\segoeui.ttf"),
-            ("Malgun Gothic Bold", r"C:\Windows\Fonts\malgunbd.ttf"),
-            ("Malgun Gothic", r"C:\Windows\Fonts\malgun.ttf"),
-        ].into_iter().filter_map(|(name, path)| fs::read(path).ok().map(|data| (name, data))).collect();
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+        let font_dir = PathBuf::from(windir).join("Fonts");
+        let mut fonts = Vec::new();
+        for (name, file) in [
+            ("Segoe UI", "segoeui.ttf"),
+            ("Consolas", "consola.ttf"),
+            ("Malgun Gothic Bold", "malgunbd.ttf"),
+            ("Malgun Gothic", "malgun.ttf"),
+        ] {
+            match fs::read(font_dir.join(file)) {
+                Ok(data) => fonts.push((name, data)),
+                Err(error) if file == "malgun.ttf" => {
+                    tracing::warn!(%error, "malgun.ttf unavailable, using fallback fonts");
+                }
+                Err(_) => {}
+            }
+        }
         ui::apply_theme(&ctx, fonts);
         let input = egui_winit::State::new(
             ctx, ViewportId::ROOT, &window, Some(window.scale_factor() as f32),
             Some(winit::window::Theme::Dark), Some(8192),
         );
         window.request_redraw();
-        Ok(Self { renderer, input, window, hwnd, edge: None, repaint: None })
+        Ok(Self { renderer, input, window, hwnd, last_cursor: None, repaint: None })
     }
 
     fn draw(&mut self, view: &mut View, feeds: &HashMap<PeerId, Feed>) -> Result<Vec<UiAction>> {
         let raw = self.input.take_egui_input(&self.window);
         let ctx = self.input.egui_ctx().clone();
         let mut output = ui::UiOutput::default();
-        let frame = ctx.run(raw, |ctx| output = ui::show(ctx, view));
+        let frame = ctx.run(raw, |ctx| {
+            output = ui::show(ctx, view);
+            if let Some(edge) = self.resize_edge(view.dock_mode) {
+                use ResizeDirection::*;
+                ctx.set_cursor_icon(match edge {
+                    North => egui::CursorIcon::ResizeNorth,
+                    NorthEast => egui::CursorIcon::ResizeNorthEast,
+                    East => egui::CursorIcon::ResizeEast,
+                    SouthEast => egui::CursorIcon::ResizeSouthEast,
+                    South => egui::CursorIcon::ResizeSouth,
+                    SouthWest => egui::CursorIcon::ResizeSouthWest,
+                    West => egui::CursorIcon::ResizeWest,
+                    NorthWest => egui::CursorIcon::ResizeNorthWest,
+                });
+            }
+        });
         self.input.handle_platform_output(&self.window, frame.platform_output);
-        if let Some(edge) = self.edge {
-            self.window.set_cursor(CursorIcon::from(edge));
-        }
         self.repaint = frame.viewport_output.get(&ViewportId::ROOT)
             .and_then(|v| Instant::now().checked_add(v.repaint_delay));
         let meshes = ctx.tessellate(frame.shapes, frame.pixels_per_point);
@@ -298,22 +360,28 @@ impl Desktop {
             debug_assert_eq!((image.width, image.height), (feed.preset.width(), feed.preset.height()));
             Some((tile.rect, &image.texture))
         }).collect();
-        self.renderer.draw_video_tiles(&tiles)?;
+        self.renderer.draw_video_tiles(&tiles, frame.pixels_per_point)?;
         self.window.pre_present_notify();
         self.renderer.render_egui(&meshes, frame.textures_delta, frame.pixels_per_point)?;
         Ok(output.actions)
     }
 
-    fn resize_edge(&self, position: PhysicalPosition<f64>) -> Option<ResizeDirection> {
+    fn resize_edge(&self, mode: DockMode) -> Option<ResizeDirection> {
         use ResizeDirection::*;
-        if self.window.is_maximized() {
+        let (x, y) = self.last_cursor?;
+        if mode.is_popup() || self.window.is_maximized() {
             return None;
         }
         let size = self.window.inner_size();
-        let left = position.x <= 6.;
-        let right = position.x >= f64::from(size.width) - 6.;
-        let top = position.y <= 6.;
-        let bottom = position.y >= f64::from(size.height) - 6.;
+        let (width, height) = (f64::from(size.width), f64::from(size.height));
+        if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
+            return None;
+        }
+        let margin = f64::from(ui::RESIZE_MARGIN) * self.window.scale_factor();
+        let left = x < margin;
+        let right = x >= width - margin;
+        let top = y < margin;
+        let bottom = y >= height - margin;
         match (left, right, top, bottom) {
             (true, _, true, _) => Some(NorthWest),
             (true, _, _, true) => Some(SouthWest),
@@ -328,12 +396,63 @@ impl Desktop {
     }
 }
 
+fn single_game(windows: &[CaptureTarget]) -> Option<&CaptureTarget> {
+    let mut games = windows.iter().filter(|w| is_auto_share_game_exe(&w.exe_name));
+    let game = games.next()?;
+    games.next().is_none().then_some(game)
+}
+
+struct AppWake;
+
+struct NetworkInbox {
+    rx: mpsc::Receiver<NetEvent>,
+    wake_queued: Arc<AtomicBool>,
+}
+
+impl NetworkInbox {
+    fn spawn(proxy: &EventLoopProxy<AppWake>) -> (mpsc::Sender<NetCommand>, Self) {
+        let (commands, mut events) = spawn_network();
+        let (tx, rx) = mpsc::channel(64);
+        let inbox = Self { rx, wake_queued: Arc::new(AtomicBool::new(false)) };
+        let wake_queued = inbox.wake_queued.clone();
+        let proxy = proxy.clone();
+        tokio::spawn(async move {
+            loop {
+                // Dropping the inbox must cancel even a silent, in-flight join.
+                let event = tokio::select! {
+                    _ = tx.closed() => break,
+                    event = events.recv() => event,
+                };
+                let Some(event) = event else { break };
+                if tx.send(event).await.is_err() {
+                    break;
+                }
+                if !wake_queued.swap(true, Ordering::AcqRel) && proxy.send_event(AppWake).is_err() {
+                    break;
+                }
+            }
+        });
+        (commands, inbox)
+    }
+}
+
+fn f9_state() -> i16 {
+    unsafe { GetAsyncKeyState(i32::from(VK_F9.0)) }
+}
+
+fn f9_pressed(state: i16, hotkey_down: &mut bool) -> bool {
+    let pressed = !*hotkey_down && (state < 0 || (state & 1) != 0);
+    *hotkey_down = state < 0;
+    pressed
+}
+
 struct App {
     view: View,
     saved: Config,
     save_at: Option<Instant>,
     tx: mpsc::Sender<NetCommand>,
-    rx: mpsc::Receiver<NetEvent>,
+    inbox: NetworkInbox,
+    proxy: EventLoopProxy<AppWake>,
     controls: VecDeque<NetCommand>,
     receivers: usize,
     capture: Option<CaptureWorker>,
@@ -344,22 +463,22 @@ struct App {
     peer_prefs: HashMap<PeerId, PeerPrefs>,
     desktop: Option<Desktop>,
     minimized: bool,
-    f9: bool,
-    next_hotkey: Instant,
+    hotkey_down: bool,
+    next_tick: Instant,
     copied_until: Option<Instant>,
     fatal: Option<anyhow::Error>,
 }
 
 impl App {
-    fn new() -> Self {
-        let (tx, rx) = spawn_network();
+    fn new(proxy: EventLoopProxy<AppWake>) -> Self {
+        let (tx, inbox) = NetworkInbox::spawn(&proxy);
         let saved = Config::load();
         Self {
             view: View { config: saved.clone(), ..Default::default() },
-            saved, save_at: None, tx, rx, controls: VecDeque::new(), receivers: 0,
+            saved, save_at: None, tx, inbox, proxy, controls: VecDeque::new(), receivers: 0,
             capture: None, audio: None, mixer: None, feeds: HashMap::new(),
             sw_decode_peers: HashSet::new(), peer_prefs: HashMap::new(), desktop: None,
-            minimized: false, f9: false, next_hotkey: Instant::now(), copied_until: None, fatal: None,
+            minimized: false, hotkey_down: false, next_tick: Instant::now(), copied_until: None, fatal: None,
         }
     }
 
@@ -459,22 +578,50 @@ impl App {
     }
 
     fn toggle_share(&mut self) {
-        if !matches!(self.view.room, RoomState::Active(_)) {
+        self.set_sharing(!self.view.live);
+    }
+
+    fn set_sharing(&mut self, start: bool) {
+        if self.view.live == start || !matches!(self.view.room, RoomState::Active(_)) {
             return;
         }
         self.view.last_error = None;
-        if self.view.live {
+        if self.view.dock_mode.is_popup() {
+            self.view.dock_mode = DockMode::Share;
+        }
+        if !start {
             self.stop();
-        } else if self.view.selected.as_ref().is_some_and(valid_target) {
+            self.redraw();
+            return;
+        }
+        if !self.view.selected.as_ref().is_some_and(valid_target) {
+            self.refresh();
+            self.view.selected = single_game(&self.view.windows).filter(|t| valid_target(t)).cloned();
+        }
+        if self.view.selected.is_some() {
             self.view.live = true;
-            self.view.picker = false;
             self.share_changed();
         } else {
-            self.view.selected = None;
-            self.refresh();
-            self.view.picker = true;
+            self.view.dock_mode = DockMode::Source { start_after_select: true };
+            self.redraw();
         }
-        self.redraw();
+    }
+
+    fn select_source(&mut self, index: usize) {
+        let Some(target) = self.view.windows.get(index).filter(|t| valid_target(t)) else {
+            // Keep the running capture and the pending start intent intact.
+            self.refresh();
+            self.view.last_error = Some("선택한 창이 닫혔습니다".into());
+            return;
+        };
+        self.capture = None;
+        self.audio = None;
+        self.view.audio_failed = false;
+        self.view.selected = Some(target.clone());
+        self.view.live = self.view.dock_mode.share_after_select(self.view.live);
+        self.view.dock_mode = DockMode::Share;
+        self.view.last_error = None;
+        self.share_changed();
     }
 
     fn refresh(&mut self) {
@@ -495,35 +642,33 @@ impl App {
         }
         let _ = self.tx.try_send(NetCommand::LeaveRoom);
         // Dropping the old event receiver also cancels an in-flight join.
-        (self.tx, self.rx) = spawn_network();
-        self.view = View { config: self.view.config.clone(), ..Default::default() };
+        (self.tx, self.inbox) = NetworkInbox::spawn(&self.proxy);
+        self.view = View {
+            config: self.view.config.clone(), maximized: self.view.maximized, ..Default::default()
+        };
         self.copied_until = None;
     }
 
     fn reset_peers(&mut self) {
         self.feeds.clear();
+        self.view.ready_video_peers.clear();
         self.sw_decode_peers.clear();
         self.peer_prefs.clear();
     }
 
-    fn reset_feed(&mut self, id: &PeerId) {
-        self.feeds.remove(id);
-        let Some(peer) = self.peer(id) else { return };
-        if self.minimized || peer.video_paused_by_me || !peer.video_live {
-            return;
-        }
-        if let Some(preset) = StreamPreset::ALL.into_iter().find(|p| {
-            p.width() == peer.width && p.height() == peer.height && p.fps() as f32 == peer.fps
-        }) {
-            self.feeds.insert(id.clone(), Feed {
-                decoder: None, frame: None, preset, last_kf_request: None,
-            });
-        }
-    }
-
     fn pause(&mut self, id: &PeerId, paused: bool) {
         self.control(NetCommand::SetPeerVideoPaused { peer_id: id.clone(), paused });
-        self.reset_feed(id);
+        self.view.ready_video_peers.remove(id);
+        // Retain only the negotiated preset. Measured FPS cannot recreate it.
+        if let Some(feed) = self.feeds.get_mut(id) {
+            feed.reset();
+            feed.last_kf_request = None;
+        }
+        if let RoomState::Active(room) = &mut self.view.room {
+            if let Some(peer) = room.peers.iter_mut().find(|p| &p.id == id) {
+                peer.fps = 0.0;
+            }
+        }
     }
 
     fn minimize(&mut self, minimized: bool) {
@@ -532,7 +677,7 @@ impl App {
         }
         self.minimized = minimized;
         if minimized {
-            self.feeds.clear();
+            self.view.ready_video_peers.clear();
             if let Some(d) = &mut self.desktop {
                 d.renderer.release_tiles();
             }
@@ -567,7 +712,10 @@ impl App {
         let Some(d) = &mut self.desktop else { return };
         match action {
             UiAction::DragWindow => { let _ = d.window.drag_window(); }
-            UiAction::ToggleMaximize => d.window.set_maximized(!d.window.is_maximized()),
+            UiAction::ToggleMaximize => {
+                d.window.set_maximized(!d.window.is_maximized());
+                self.view.maximized = d.window.is_maximized();
+            }
             UiAction::Close => events.exit(),
             UiAction::Minimize => d.window.set_minimized(true),
             UiAction::DismissError => {
@@ -600,32 +748,24 @@ impl App {
                     self.copied_until = Some(Instant::now() + Duration::from_secs(2));
                 }
             }
-            UiAction::ToggleShare => self.toggle_share(),
+            UiAction::StartShare => self.set_sharing(true),
+            UiAction::StopShare => self.set_sharing(false),
             UiAction::ToggleAudio => {
                 self.view.config.share_game_audio = self.view.audio_failed || !self.view.config.share_game_audio;
                 self.view.audio_failed = false;
                 self.view.last_error = None;
                 self.share_changed();
             }
-            UiAction::Picker(open) => {
-                self.view.picker = open;
-                if open {
+            UiAction::SetDock(mode) => {
+                self.view.dock_mode = mode;
+                if matches!(mode, DockMode::Source { .. }) {
                     self.refresh();
                 }
             }
             UiAction::Refresh => self.refresh(),
-            UiAction::Select(index) => {
-                if let Some(target) = self.view.windows.get(index) {
-                    self.capture = None;
-                    self.audio = None;
-                    self.view.audio_failed = false;
-                    self.view.selected = Some(target.clone());
-                    self.view.picker = false;
-                    self.view.last_error = None;
-                    self.share_changed();
-                }
-            }
+            UiAction::Select(index) => self.select_source(index),
             UiAction::Quality(preset) => {
+                self.view.dock_mode = DockMode::Share;
                 if preset != self.view.config.preset {
                     self.view.config.preset = preset;
                     self.capture = None;
@@ -658,6 +798,9 @@ impl App {
 
     fn enter_room(&mut self, self_id: PeerId, ticket: String, is_host: bool) {
         self.reset_peers();
+        // Consume the lobby latch and require release if F9 is already held.
+        self.hotkey_down = f9_state() < 0;
+        self.next_tick = Instant::now() + HOTKEY_INTERVAL;
         self.view.ticket.clear();
         self.view.room = RoomState::Active(ActiveRoom {
             is_host, ticket, self_id, self_name: self.view.config.nickname.clone(),
@@ -669,20 +812,6 @@ impl App {
     fn peer(&self, id: &PeerId) -> Option<&RemotePeer> {
         let RoomState::Active(room) = &self.view.room else { return None };
         room.peers.iter().find(|peer| &peer.id == id)
-    }
-
-    fn video(&mut self, id: &PeerId, packet: &VideoFramePacket) -> Result<bool> {
-        let Some(feed) = self.feeds.get_mut(id) else { return Ok(false) };
-        let Some(desktop) = &self.desktop else { return Ok(false) };
-        feed.receive(&desktop.renderer, packet, self.sw_decode_peers.contains(id))
-    }
-
-    fn recover(&mut self, peer_id: PeerId, error: anyhow::Error) {
-        tracing::warn!(%error, "recovering remote video with software decoding");
-        if let Some(feed) = self.feeds.get_mut(&peer_id) {
-            feed.reset();
-            self.sw_decode_peers.insert(peer_id);
-        }
     }
 
     fn network(&mut self, event: NetEvent) {
@@ -716,6 +845,8 @@ impl App {
                     room.remove_peer(&peer_id);
                 }
                 self.feeds.remove(&peer_id);
+                self.view.ready_video_peers.remove(&peer_id);
+                self.sw_decode_peers.remove(&peer_id);
                 if let Some(mixer) = &self.mixer {
                     mixer.remove_peer(&peer_id);
                 }
@@ -724,11 +855,8 @@ impl App {
             NetEvent::PeerStreamMeta { peer_id, video_live, audio_live, width, height, fps } => {
                 if let RoomState::Active(room) = &mut self.view.room {
                     if let Some(peer) = room.peers.iter_mut().find(|p| p.id == peer_id) {
-                        let changed = !peer.video_live || peer.width != width || peer.height != height
-                            || peer.fps != fps as f32;
                         peer.width = width;
                         peer.height = height;
-                        peer.fps = fps as f32;
                         peer.video_live = video_live;
                         peer.audio_live = audio_live;
                         if let Some(mixer) = &self.mixer {
@@ -741,8 +869,17 @@ impl App {
                         if !video_live && matches!(&room.layout, LayoutMode::Focused(id) if id == &peer_id) {
                             room.layout = LayoutMode::AutoGrid;
                         }
-                        if !video_live || changed {
-                            self.reset_feed(&peer_id);
+                        let preset = StreamPreset::ALL.into_iter().find(|p| {
+                            video_live && p.width() == width && p.height() == height && p.fps() == fps
+                        });
+                        if self.feeds.get(&peer_id).map(|feed| feed.preset) != preset {
+                            self.view.ready_video_peers.remove(&peer_id);
+                            peer.fps = 0.0;
+                            if let Some(preset) = preset {
+                                self.feeds.insert(peer_id, Feed::new(preset));
+                            } else {
+                                self.feeds.remove(&peer_id);
+                            }
                         }
                     }
                 }
@@ -751,7 +888,13 @@ impl App {
             NetEvent::PeerRtt { peer_id, rtt_ms } => {
                 if let RoomState::Active(room) = &mut self.view.room {
                     if let Some(peer) = room.peers.iter_mut().find(|p| p.id == peer_id) {
+                        if peer.rtt_ms == rtt_ms {
+                            return;
+                        }
                         peer.rtt_ms = rtt_ms;
+                    }
+                    if matches!(&room.layout, LayoutMode::Focused(id) if id != &peer_id) {
+                        return;
                     }
                 }
             }
@@ -766,11 +909,18 @@ impl App {
                 self.share_changed();
             }
             NetEvent::VideoFrameReceived { peer_id, frame } => {
-                match self.video(&peer_id, &frame) {
-                    Ok(false) => return,
-                    Ok(true) => {}
-                    Err(err) => self.recover(peer_id, err),
+                if self.minimized || self.peer(&peer_id).is_none_or(|p| p.video_paused_by_me) {
+                    return;
                 }
+                let Some(feed) = self.feeds.get_mut(&peer_id) else { return };
+                let Some(desktop) = &self.desktop else { return };
+                let cpu = self.sw_decode_peers.contains(&peer_id);
+                if let Err(error) = feed.receive(&desktop.renderer, &frame, cpu) {
+                    feed.recover(error);
+                    self.sw_decode_peers.insert(peer_id);
+                }
+                // Coalesce immediate and asynchronous decoder output in poll_video.
+                return;
             }
             NetEvent::AudioPacketReceived { peer_id, packet } => {
                 if self.peer(&peer_id).is_some_and(|p| p.audio_live && !p.audio_muted_by_me) {
@@ -808,6 +958,7 @@ impl App {
     fn workers(&mut self) {
         if self.view.live && self.view.selected.as_ref().is_some_and(|target| !valid_target(target)) {
             self.stop();
+            self.view.selected = None;
             self.view.last_error = Some("공유하던 창이 닫혔습니다".into());
             self.redraw();
         }
@@ -833,15 +984,61 @@ impl App {
         }
     }
 
+    fn has_active_video_work(&self, now: Instant) -> bool {
+        if self.minimized {
+            return false;
+        }
+        self.capture.as_ref().is_some_and(|worker| worker.encoding.load(Ordering::Relaxed))
+            || self.feeds.values().any(|feed| {
+                feed.last_packet.is_some_and(|t| now.duration_since(t) < VIDEO_ACTIVITY)
+            })
+    }
+
+    fn poll_video(&mut self, now: Instant) -> bool {
+        let RoomState::Active(room) = &mut self.view.room else { return false };
+        if self.minimized {
+            return false;
+        }
+        let mut changed = false;
+        for peer in &mut room.peers {
+            if peer.video_paused_by_me {
+                continue;
+            }
+            let id = &peer.id;
+            let Some(feed) = self.feeds.get_mut(id) else { continue };
+            if let Err(error) = feed.poll() {
+                feed.recover(error);
+                self.sw_decode_peers.insert(id.clone());
+            }
+            let updated = std::mem::take(&mut feed.updated);
+            let ready = &mut self.view.ready_video_peers;
+            let lost = feed.frame.is_none() && ready.remove(id);
+            if updated && !ready.contains(id) {
+                ready.insert(id.clone());
+            }
+            let fps = feed.delivered_fps(now);
+            let stalled = peer.fps > 0.0 && fps == 0.0;
+            peer.fps = fps;
+            if !matches!(&room.layout, LayoutMode::Focused(focused) if focused != id) {
+                changed |= updated || lost || stalled;
+            }
+            // Also retry static streams. Never overtake a pending resume.
+            if self.controls.is_empty() && feed.request_due(now) {
+                feed.last_kf_request = Some(now);
+                let _ = self.tx.try_send(NetCommand::RequestKeyframe { peer_id: id.clone() });
+            }
+        }
+        changed
+    }
+
     fn pump(&mut self, events: &ActiveEventLoop) {
         let now = Instant::now();
-        if now >= self.next_hotkey {
-            self.next_hotkey = now + HOTKEY_INTERVAL;
-            let pressed = unsafe { GetAsyncKeyState(i32::from(VK_F9.0)) < 0 };
-            if pressed && !self.f9 {
+        if now >= self.next_tick {
+            let in_room = matches!(self.view.room, RoomState::Active(_));
+            self.next_tick = now + if in_room { HOTKEY_INTERVAL } else { LOBBY_INTERVAL };
+            if in_room && f9_pressed(f9_state(), &mut self.hotkey_down) {
                 self.toggle_share();
             }
-            self.f9 = pressed;
             if let Some(d) = &self.desktop {
                 self.minimize(d.window.is_minimized().unwrap_or(false));
             }
@@ -860,35 +1057,10 @@ impl App {
         }
 
         self.flush_controls();
-        for _ in 0..64 {
-            let Ok(event) = self.rx.try_recv() else { break };
-            self.network(event);
-        }
-        let mut changed = false;
-        let mut failures = Vec::new();
-        for (id, feed) in &mut self.feeds {
-            match feed.poll() {
-                Ok(updated) => changed |= updated,
-                Err(error) => failures.push((id.clone(), error)),
-            }
-        }
-        for (id, error) in failures {
-            self.recover(id, error);
-            changed = true;
-        }
-        // Retry even on a static stream with no packets. Never queue retries
-        // behind a full channel or overtake a pending resume command.
-        if self.controls.is_empty() {
-            for (id, feed) in &mut self.feeds {
-                if feed.request_due(now) {
-                    feed.last_kf_request = Some(now);
-                    let _ = self.tx.try_send(NetCommand::RequestKeyframe { peer_id: id.clone() });
-                }
-            }
-        }
-        let mut wake = self.next_hotkey;
-        if matches!(&self.view.room, RoomState::Active(room) if !room.peers.is_empty()) {
-            wake = wake.min(now + Duration::from_millis(5));
+        let mut changed = self.poll_video(now);
+        let mut wake = self.next_tick;
+        if self.has_active_video_work(now) {
+            wake = wake.min(now + VIDEO_INTERVAL);
         }
         if !self.minimized {
             if let Some(repaint) = self.desktop.as_ref().and_then(|d| d.repaint) {
@@ -910,11 +1082,24 @@ fn apply_gain(mixer: &SquadAudioMixer, peer: &RemotePeer) {
     mixer.set_peer_gain(&peer.id, peer.audio_muted_by_me, peer.audio_volume);
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<AppWake> for App {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: AppWake) {
+        // Re-arm before taking the batch. New arrivals get their own wake so a
+        // continuous stream cannot keep us here and starve input or rendering.
+        self.inbox.wake_queued.store(false, Ordering::Release);
+        for _ in 0..self.inbox.rx.len() {
+            let Ok(event) = self.inbox.rx.try_recv() else { break };
+            self.network(event);
+        }
+    }
+
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.desktop.is_none() {
             match Desktop::new(events, &self.view.config) {
-                Ok(d) => self.desktop = Some(d),
+                Ok(d) => {
+                    self.view.maximized = d.window.is_maximized();
+                    self.desktop = Some(d);
+                }
                 Err(error) => self.fail(events, error),
             }
         }
@@ -928,7 +1113,7 @@ impl ApplicationHandler for App {
         if let WindowEvent::MouseInput {
             state: ElementState::Pressed, button: MouseButton::Left, ..
         } = &event {
-            if let Some(edge) = d.edge {
+            if let Some(edge) = d.resize_edge(self.view.dock_mode) {
                 let _ = d.window.drag_resize_window(edge);
                 return;
             }
@@ -942,13 +1127,15 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::CursorMoved { position, .. } => {
-                d.edge = d.resize_edge(position);
-                if let Some(edge) = d.edge {
-                    d.window.set_cursor(CursorIcon::from(edge));
-                }
+                d.last_cursor = Some((position.x, position.y));
             }
-            WindowEvent::CursorLeft { .. } => d.edge = None,
+            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => d.last_cursor = None,
+            WindowEvent::ScaleFactorChanged { .. } => {
+                self.view.maximized = d.window.is_maximized();
+                d.window.request_redraw();
+            }
             WindowEvent::Resized(size) => {
+                self.view.maximized = d.window.is_maximized();
                 let minimized = d.window.is_minimized().unwrap_or(false)
                     || size.width == 0 || size.height == 0;
                 if !minimized {
@@ -956,7 +1143,7 @@ impl ApplicationHandler for App {
                         self.fail(events, err);
                         return;
                     }
-                    if !d.window.is_maximized() {
+                    if !self.view.maximized {
                         let logical = size.to_logical::<u32>(d.window.scale_factor());
                         self.view.config.window_width = logical.width;
                         self.view.config.window_height = logical.height;
@@ -1006,9 +1193,9 @@ fn main() -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let events = EventLoop::new()?;
+    let events = EventLoop::<AppWake>::with_user_event().build()?;
     let _media = MediaFoundation::start()?;
-    let mut app = App::new();
+    let mut app = App::new(events.create_proxy());
     events.run_app(&mut app)?;
     if let Some(error) = app.fatal {
         return Err(error);
@@ -1021,10 +1208,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn waiting_feed_limits_requests_across_decoder_resets() {
-        let mut feed = Feed {
-            decoder: None, frame: None, preset: StreamPreset::P720Fps30, last_kf_request: None,
+    fn smart_share_requires_exactly_one_allowlisted_window() {
+        let target = |hwnd, exe_name: &str, is_game_priority| CaptureTarget {
+            hwnd, pid: 1, title: String::new(), exe_name: exe_name.into(), is_game_priority,
         };
+        let mut windows = vec![target(1, "Code.exe", true)];
+        assert!(single_game(&windows).is_none());
+        windows.push(target(2, "EscapeFromTarkov.exe", false));
+        windows.push(target(3, "explorer.exe", false));
+        assert_eq!(single_game(&windows).map(|w| w.hwnd), Some(2));
+        windows.push(target(4, "CS2.EXE", true));
+        assert!(single_game(&windows).is_none());
+    }
+
+    #[test]
+    fn f9_accepts_short_taps_and_ignores_repeats_until_release() {
+        let mut down = true; // Held on entry.
+        assert!(!f9_pressed(i16::MIN | 1, &mut down));
+        assert!(!f9_pressed(0, &mut down));
+        assert!(f9_pressed(1, &mut down));
+        assert!(f9_pressed(i16::MIN, &mut down));
+        assert!(!f9_pressed(i16::MIN | 1, &mut down));
+        assert!(!f9_pressed(0, &mut down));
+        assert!(f9_pressed(i16::MIN | 1, &mut down));
+    }
+
+    #[test]
+    fn frame_count_expires_without_changing_the_negotiated_preset() {
+        let mut feed = Feed::new(StreamPreset::P720Fps60);
+        let start = Instant::now();
+        feed.delivered.extend([start, start + Duration::from_millis(500)]);
+        assert_eq!(feed.delivered_fps(start + Duration::from_millis(999)), 2.0);
+        assert_eq!(feed.delivered_fps(start + Duration::from_secs(1)), 1.0);
+        feed.reset();
+        assert_eq!(feed.delivered_fps(start + Duration::from_secs(1)), 0.0);
+        assert_eq!(feed.preset, StreamPreset::P720Fps60);
+    }
+
+    #[test]
+    fn waiting_feed_limits_requests_across_decoder_resets() {
+        let mut feed = Feed::new(StreamPreset::P720Fps30);
         let now = Instant::now();
         assert!(feed.request_due(now));
         feed.last_kf_request = Some(now);

@@ -26,6 +26,7 @@ struct Vertex { float4 pos: SV_Position; float2 uv: TEXCOORD; float4 color: COLO
 Texture2D tex : register(t0);
 Texture2D chroma : register(t1);
 SamplerState linearClamp : register(s0);
+cbuffer TileGeometry : register(b0) { float4 tileSizeRadius; };
 
 Vertex tileVS(uint id: SV_VertexID) {
     Vertex v;
@@ -38,8 +39,8 @@ float4 tilePS(Vertex v): SV_Target {
     float y = (tex.Sample(linearClamp, v.uv).r * 255 - 16) / 219;
     float2 uv = (chroma.Sample(linearClamp, v.uv).rg * 255 - 128) / 224;
     float3 rgb = y + float3(1.5748 * uv.y, -0.187324 * uv.x - 0.468124 * uv.y, 1.8556 * uv.x);
-    float2 size = 1.0 / fwidth(v.uv);
-    float radius = min(8.0, min(size.x, size.y) * 0.5);
+    float2 size = tileSizeRadius.xy;
+    float radius = min(tileSizeRadius.z, min(size.x, size.y) * 0.5);
     float2 q = (abs(v.uv - 0.5) - 0.5) * size + radius;
     float d = length(max(q, 0)) + min(max(q.x, q.y), 0) - radius;
     return float4(saturate(rgb) * (1 - smoothstep(-0.5, 0.5, d)), 1);
@@ -130,6 +131,14 @@ fn viewport(x: f32, y: f32, w: f32, h: f32) -> D3D11_VIEWPORT {
 
 type Planes = [Option<ID3D11ShaderResourceView>; 2];
 
+fn tile_viewport(r: TileRect) -> D3D11_VIEWPORT {
+    let x0 = r.x.round();
+    let y0 = r.y.round();
+    let x1 = (r.x + r.width).round();
+    let y1 = (r.y + r.height).round();
+    viewport(x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0))
+}
+
 fn nv12_planes(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Result<Planes> {
     Ok([
         Some(view(device, texture, DXGI_FORMAT_R8_UNORM)?),
@@ -147,6 +156,8 @@ pub struct D3dRenderer {
     sampler: ID3D11SamplerState,
     blend: ID3D11BlendState,
     tile: Program,
+    tile_geometry: DynamicBuffer,
+    last_geometry: [f32; 4],
     // Retain failed textures too, so a new texture cannot reuse a cached pointer.
     planes: HashMap<usize, Result<Planes, ID3D11Texture2D>>,
     gui: Gui,
@@ -201,7 +212,8 @@ impl D3dRenderer {
         Ok(Self {
             device, context, chain, target: None, dimensions: (width, height),
             sampler: sampler.context("sampler")?, raster: raster.context("rasterizer")?,
-            blend: blend.context("blend")?, tile, gui, planes: HashMap::new(),
+            blend: blend.context("blend")?, tile, tile_geometry: DynamicBuffer::default(),
+            last_geometry: [0.; 4], gui, planes: HashMap::new(),
         })
     }
 
@@ -225,7 +237,9 @@ impl D3dRenderer {
         Ok(())
     }
 
-    pub fn draw_video_tiles(&mut self, tiles: &[(TileRect, &ID3D11Texture2D)]) -> Result<()> {
+    pub fn draw_video_tiles(&mut self, tiles: &[(TileRect, &ID3D11Texture2D)], scale_factor: f32)
+        -> Result<()>
+    {
         let ctx = &self.context;
         let (width, height) = self.dimensions;
         self.planes.retain(|key, _| tiles.iter().any(|(_, t)| t.as_raw() as usize == *key));
@@ -254,8 +268,16 @@ impl D3dRenderer {
                     })
                 });
                 let Ok(views) = planes else { continue };
+                let vp = tile_viewport(r);
+                // Equal-sized tiles and steady-state frames share one 16-byte upload.
+                let geometry = [vp.Width, vp.Height, 8.0 * scale_factor, 0.0];
+                if geometry != self.last_geometry {
+                    self.tile_geometry.upload(&self.device, ctx, D3D11_BIND_CONSTANT_BUFFER, &geometry)?;
+                    self.last_geometry = geometry;
+                }
+                ctx.PSSetConstantBuffers(0, Some(std::slice::from_ref(&self.tile_geometry.buffer)));
                 ctx.PSSetShaderResources(0, Some(views));
-                ctx.RSSetViewports(Some(&[viewport(r.x, r.y, r.width, r.height)]));
+                ctx.RSSetViewports(Some(&[vp]));
                 ctx.Draw(4, 0);
             }
             ctx.PSSetShaderResources(0, Some(&[None, None]));
@@ -280,7 +302,7 @@ struct DynamicBuffer {
 }
 
 impl DynamicBuffer {
-    // Only called with tightly packed Vertex and u32 slices, both plain data.
+    // Only called with tightly packed Vertex, u32 or f32 slices (plain data).
     fn upload<T: Copy>(&mut self, device: &ID3D11Device, ctx: &ID3D11DeviceContext,
                        bind: D3D11_BIND_FLAG, data: &[T]) -> Result<()> {
         let bytes = u32::try_from(size_of_val(data))?;
@@ -435,5 +457,24 @@ impl Gui {
             self.textures.remove(&id);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opposite_edges_snap_independently_at_fractional_dpi() {
+        for scale in [1.0, 1.25, 1.5] {
+            let left = tile_viewport(TileRect {
+                x: 8.25 * scale, y: 44.25 * scale, width: 251.25 * scale, height: 141.25 * scale,
+            });
+            let right = tile_viewport(TileRect {
+                x: 267.5 * scale, y: 44.25 * scale, width: 251.25 * scale, height: 141.25 * scale,
+            });
+            assert_eq!(right.TopLeftX - (left.TopLeftX + left.Width), 8.0 * scale);
+            assert_eq!(left.TopLeftY + left.Height, (185.5 * scale).round());
+        }
     }
 }

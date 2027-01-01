@@ -1,42 +1,49 @@
-# HangGangView — Design & UX Contract
+# HangGangView — Design & UX Contract (v2 — Obsidian Studio + Zero-Chrome Stage + In-Place Mixer)
 
 ## Product Truth
 - **Purpose**: Ultra-lightweight native Windows screen-sharing app for 1–4 friends (Tarkov / FPS squad) replacing Discord screen share without VRAM/RAM overhead.
-- **Mode**: `Operate` — live teammate feeds are 100% the hero; UI chrome recedes completely until needed.
-- **Zero-Slop Rule**: No neon glows, no rainbow gradients, no glassmorphism blur spam, no 1px gray table borders, no telemetry vomit on idle tiles, no fake animations.
+- **Mode**: `Operate` — live teammate feeds are 100% the hero; controls live cleanly in one compact title bar and one centered studio dock.
+- **Zero-Slop Rule**: No neon glows, no rainbow gradients, no glassmorphism blur spam, no permanent sidebars, no fake animations (`animation_time = 0.0`), zero continuous idle repaints.
 
-## Color & Tonal Ladder (Dark Mode Native)
-- `--void`: `#000000` (outer frame, 8px video tile gutters, canvas void)
-- `--panel`: `#121212` (bottom control dock, lobby card, popover menus)
-- `--elev`: `#1A1A1A` (input fields, segmented track, secondary buttons)
-- `--hover`: `#242424` (hovered controls, active menu row)
-- `--active`: `#2E2E2E` (pressed state)
-- `--ink`: `#F2F2F2` (primary labels, active peer names)
-- `--ink-2`: `#A3A3A3` (secondary labels, metadata, inactive controls)
-- `--ink-3`: `#666666` (hints, placeholders, muted icons)
-- `--accent`: `#E5E5E5` / `#10B981` (primary CTA uses crisp high-contrast light pill `#F2F2F2` with `#0A0A0A` ink; live status uses quiet emerald `#22C55E` 4px dot; live stop/danger uses muted crimson `#EF4444` only when actively broadcasting or disconnecting)
+## Color & Tonal Ladder (Dark Mode Native, WCAG AA >= 4.5:1)
+- `VOID`: `#000000` (outer canvas and `8pt` video tile gutters)
+- `PANEL`: `#121212` (lobby card, centered dock capsule, popovers)
+- `ELEV`: `#1A1A1A` (inputs, secondary buttons, vacant slot accents)
+- `HOVER`: `#242424` (hovered controls and menu rows)
+- `ACTIVE`: `#2E2E2E` (pressed / selected states)
+- `HAIRLINE`: `rgba(255, 255, 255, 0.08)` (quiet 1px studio border on lobby card, dock capsule, popovers, titlebar divider — never on video tiles)
+- `INK`: `#F2F2F2` (primary text, headings, peer names)
+- `SECONDARY`: `#A3A3A3` (secondary labels, inactive buttons)
+- `MUTED`: `#999999` (hints, placeholders, telemetry metadata — `>= 4.77:1` on `#2E2E2E`)
+- `CTA_INK`: `#0A0A0A` (dark text on `#F2F2F2` primary CTA)
+- `LIVE`: `#22C55E` (connected / receiving dot, active game-audio tint)
+- `STOP_BG` / `STOP_INK`: `#281517` / `#FECACA` (active broadcast stop CTA, dismissible error pill)
+- `HUD`: `#0A0A0ADB` (video overlay pills)
 
-## Geometry & Spacing
-- Window: Frameless Win32 (`decorations: false`), custom `36px` top bar with drag region and quiet window controls.
-- Video Stage: Pure `#000000` background, `8px` outer margin, `8px` gutters between tiles, `8px` smooth SDF rounded corners on every video tile.
-- Bottom Control Dock: Slim `52px` borderless tonal bar (`#121212`, `8px` radius, `8px` margin from bottom/sides).
-- Typography: Windows native `Malgun Gothic` (Korean + Latin crispness) paired with `Segoe UI` fallback; tabular figures for FPS/ms readouts.
+## Typography
+- Primary Korean + Latin: `Malgun Gothic` (`malgun.ttf`) + `Malgun Gothic Bold` (`malgunbd.ttf`, font family `"primary"`), loaded from `%WINDIR%\Fonts` with `Segoe UI` fallback.
+- Monospace: Keep genuine monospace font (`Consolas` / `Cascadia Mono` / built-in Hack) first in `FontFamily::Monospace` for crisp tabular FPS/RTT figures (never overridden by Malgun Gothic).
+- Scale: Lobby title `24pt` Bold · Primary CTA `14pt` Bold · Peer name `13pt` Bold · Inputs/controls `13pt` Regular · Secondary `12pt` Regular · Telemetry `11pt` Monospace.
 
-## Layout & Interaction Rules
-1. **Lobby**: Single centered `#121212` card (`380px` wide) on `#000000` void. Nickname field + `방 만들기` primary button + 1-line invite code paste input (`Enter` to join). No onboarding carousel, no account/login.
-2. **In-Room Stage (0–3 remote feeds)**:
-   - Self preview is **OFF by default** so zero screen space or GPU decode is wasted.
-   - 0 streams: Calm centered empty state (`공유 중인 팀원이 없습니다 · F9로 내 화면 공유`).
-   - 1 stream: Full stage aspect-fitted tile.
-   - 2 streams: Side-by-side (or stacked on vertical monitors) with `8px` void gutter.
-   - 3 streams: Clean 2×2 / asymmetric Bento grid with `8px` void gutters.
-   - Click any tile → smooth focus mode (100% stage); click again or `Esc` → return to `AutoGrid`.
-3. **Tile HUD**:
-   - Idle: Bottom-left quiet dark pill (`#0A0A0ACC`, `6px` radius) showing `4px` status dot + nickname only.
-   - Hover: Top-right quiet pill revealing `[Audio Mute/Vol] [Pause] [Focus]` + subtle `30fps · 42ms` readout.
-4. **Bottom Dock (`52px`)**:
-   - Left: `[공유 시작 / 중지 (F9)]` + `[창 선택]` popover (auto-prioritizes fullscreen/game windows like `EscapeFromTarkov`).
-   - Center: Quality segmented pill (`720p30` · `720p60` · `1080p30`) + `[게임음 ON/OFF]` toggle.
-   - Right: `[초대 코드 복사]` (instant `"복사됨"` inline confirmation) + `[나가기]`.
-5. **Tarkov VRAM-Saver Defaults**:
-   - Minimizing the window pauses all incoming video decoding (`PauseVideo` signal) and releases unnecessary GPU pressure immediately.
+## Geometry & Layout
+- Window: Frameless Win32 (`decorations: false`, min `660×440`, default `1180×720`), DPI-scaled `6pt` resize border on all edges/corners, custom `36pt` title bar.
+- Title Bar (`36pt`):
+  - Left: Geometric `H` mark (`18×18`, `#F2F2F2`/`#0A0A0A`, `4pt` radius) + `HangGangView` wordmark + (in room) subtle `● 스쿼드 N/4` pill + (when sharing) subtle `● 공유 중 · 720p30` pill.
+  - Middle: Drag region (double-click toggles maximize; never overlaps buttons or resize edges).
+  - Right: (in room) `[초대 코드 복사]` (in-place `"복사됨 ✓"` with stable widget ID) + `[나가기]` + native window controls (`—`, `□` / maximized `❐` restore icon, `×`).
+- Video Stage:
+  - Pure `#000000`, `8pt` outer margin, `8pt` gutters, DPI-scaled `8pt` smooth SDF rounded corners in D3D11 shader (`8px @ 100%`, `10px @ 125%`, `12px @ 150%`).
+  - Empty room (0 streams): Calm 4-slot squad presence strip (avatar initial + name + status for joined peers, dashed vacant slot with 1-click invite copy) + concise F9 guidance.
+  - Active video tiles:
+    - If first decoded frame has not arrived yet, show quiet `"연결 중…"` overlay instead of a misleading green live dot.
+    - Bottom-left quiet dark pill: status dot + **bold** peer name (measured ellipsis) + directly clickable speaker mute toggle when audio is active.
+    - Top-right hover HUD (kept mounted during active slider drag!): optional monospace `30fps · 14ms` (suppressed first when narrow), mute toggle, quantized 1% volume slider, pause toggle, focus/grid toggle.
+- Centered Studio Dock (`52pt` height, width `(screen_w - 16).min(864)`, `10pt` radius, `#121212` + `HAIRLINE`):
+  - `DockMode::Share` (default): `[공유 시작 · F9]` / `[● 공유 중지 · F9]` · `[창 선택 ▾]` (flexible width, measured ellipsis) · `[720p30 ▾]` (quality dropdown) · `[게임음]` toggle · `[믹서]` button (shows subtle dot when any peer is paused/muted).
+  - `DockMode::Mixer` (in-place swap, zero stage shift): compact `[공유/중지 F9]` left · up to 3 connected peers with name, `%`, `80pt+` slider, mute & pause/resume buttons · `[닫기]` right.
+  - `DockMode::Source { start_after_select }` & `DockMode::Quality`: foreground popups clamped inside `screen.shrink(8.0)`, consuming outside clicks cleanly on dismissal.
+  - Smart 1-click Share (`F9` or button): if no source is selected and exactly 1 priority game window (e.g., Tarkov) is running, auto-select and start immediately; otherwise open `DockMode::Source { start_after_select: true }` so selecting a window starts broadcasting right away.
+- Lobby (`380pt` centered card, `#121212` + `HAIRLINE`):
+  - Vertically centered `TextEdit::singleline` inputs with quiet focus outline (`닉네임`, `초대 코드 붙여넣기 (HGV1-...)`).
+  - Full-width `#F2F2F2` primary `방 만들기` button + immediate invite input + `입장` (`Enter` submits).
+  - Reserved error row at card bottom so validation messages never shift layout.

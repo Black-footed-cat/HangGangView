@@ -402,6 +402,10 @@ fn single_game(windows: &[CaptureTarget]) -> Option<&CaptureTarget> {
     games.next().is_none().then_some(game)
 }
 
+fn auto_share_target(windows: &[CaptureTarget]) -> Option<CaptureTarget> {
+    single_game(windows).filter(|target| valid_target(target)).cloned()
+}
+
 struct AppWake;
 
 struct NetworkInbox {
@@ -596,7 +600,7 @@ impl App {
         }
         if !self.view.selected.as_ref().is_some_and(valid_target) {
             self.refresh();
-            self.view.selected = single_game(&self.view.windows).filter(|t| valid_target(t)).cloned();
+            self.view.selected = auto_share_target(&self.view.windows);
         }
         if self.view.selected.is_some() {
             self.view.live = true;
@@ -741,13 +745,7 @@ impl App {
                 }
             }
             UiAction::Leave => self.leave(),
-            UiAction::Copy => {
-                if let RoomState::Active(room) = &self.view.room {
-                    d.input.set_clipboard_text(room.ticket.clone());
-                    self.view.copied = true;
-                    self.copied_until = Some(Instant::now() + Duration::from_secs(2));
-                }
-            }
+            UiAction::Copy => self.copy_invite(Duration::from_secs(2)),
             UiAction::StartShare => self.set_sharing(true),
             UiAction::StopShare => self.set_sharing(false),
             UiAction::ToggleAudio => {
@@ -796,6 +794,14 @@ impl App {
         self.redraw();
     }
 
+    fn copy_invite(&mut self, duration: Duration) {
+        if let (Some(d), RoomState::Active(room)) = (&mut self.desktop, &self.view.room) {
+            d.input.set_clipboard_text(room.ticket.clone());
+            self.view.copied = true;
+            self.copied_until = Some(Instant::now() + duration);
+        }
+    }
+
     fn enter_room(&mut self, self_id: PeerId, ticket: String, is_host: bool) {
         self.reset_peers();
         // Consume the lobby latch and require release if F9 is already held.
@@ -806,6 +812,13 @@ impl App {
             is_host, ticket, self_id, self_name: self.view.config.nickname.clone(),
             peers: Vec::new(), layout: LayoutMode::AutoGrid,
         });
+        if is_host {
+            self.copy_invite(Duration::from_secs(3));
+        }
+        self.refresh();
+        if self.view.selected.is_none() {
+            self.view.selected = auto_share_target(&self.view.windows);
+        }
         self.metadata();
     }
 
@@ -819,7 +832,13 @@ impl App {
             NetEvent::RoomHosted { self_id, ticket } => self.enter_room(self_id, ticket, true),
             NetEvent::RoomJoined { self_id, ticket } => self.enter_room(self_id, ticket, false),
             NetEvent::RoomError(error) => {
+                let retry_join = self.view.lobby_join_mode && matches!(self.view.room, RoomState::Connecting);
+                let ticket = std::mem::take(&mut self.view.ticket);
                 self.leave();
+                if retry_join {
+                    self.view.lobby_join_mode = true;
+                    self.view.ticket = ticket;
+                }
                 self.view.last_error = Some(error);
             }
             NetEvent::PeerConnected { peer_id, name } => {

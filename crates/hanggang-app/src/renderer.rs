@@ -43,7 +43,8 @@ float4 tilePS(Vertex v): SV_Target {
     float radius = min(tileSizeRadius.z, min(size.x, size.y) * 0.5);
     float2 q = (abs(v.uv - 0.5) - 0.5) * size + radius;
     float d = length(max(q, 0)) + min(max(q.x, q.y), 0) - radius;
-    return float4(saturate(rgb) * (1 - smoothstep(-0.5, 0.5, d)), 1);
+    float3 bg = float3(8.0/255.0, 8.0/255.0, 10.0/255.0);
+    return float4(lerp(bg, saturate(rgb), 1 - smoothstep(-0.5, 0.5, d)), 1);
 }
 Vertex guiVS(float2 xy: POSITION, float2 uv: TEXCOORD, float4 color: COLOR) {
     Vertex v;
@@ -249,7 +250,10 @@ impl D3dRenderer {
                 self.device.CreateRenderTargetView(&back, None, Some(&mut self.target))?;
             }
             ctx.OMSetRenderTargets(Some(std::slice::from_ref(&self.target)), None);
-            ctx.ClearRenderTargetView(self.target.as_ref().context("backbuffer")?, &[0., 0., 0., 1.]);
+            ctx.ClearRenderTargetView(
+                self.target.as_ref().context("backbuffer")?,
+                &[8.0 / 255.0, 8.0 / 255.0, 10.0 / 255.0, 1.0],
+            );
             ctx.OMSetBlendState(&self.blend, None, u32::MAX);
             ctx.RSSetState(&self.raster);
             ctx.RSSetScissorRects(Some(&[RECT {

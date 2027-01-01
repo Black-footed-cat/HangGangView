@@ -242,27 +242,41 @@ pub fn compute_tile_layout(
     let (width, gap_x) = split_axis(stage.width, columns, gutter);
     let (height, gap_y) = split_axis(stage.height, rows, gutter);
 
-    active_peers[..count]
+    let mut tiles: Vec<_> = active_peers[..count]
         .iter()
         .enumerate()
         .map(|(i, peer)| {
-            let offset = if i == 2 && columns == 2 {
-                (stage.width - width) * 0.5
-            } else {
-                (i % columns) as f32 * (width + gap_x)
-            };
-            let x = stage.x + offset;
             let y = stage.y + (i / columns) as f32 * (height + gap_y);
             // Avoid rounding a fractional last row past the stage edge.
             let cell = TileRect {
-                x,
+                x: stage.x + (stage.width - width) * 0.5,
                 y,
-                width: width.min(stage.x + stage.width - x),
+                width,
                 height: height.min(stage.y + stage.height - y),
             };
             fit(cell, peer)
         })
-        .collect()
+        .collect();
+
+    if columns == 2 {
+        // Pack the fitted video edges, leaving any spare space outside the pair.
+        let (pair, rest) = tiles.split_at_mut(2);
+        let total_width = pair[0].rect.width + gap_x + pair[1].rect.width;
+        pair[0].rect.x = stage.x + (stage.width - total_width) * 0.5;
+        pair[1].rect.x = pair[0].rect.x + pair[0].rect.width + gap_x;
+
+        if let Some(bottom) = rest.first_mut() {
+            // Align both lower edges to the gutter even for mixed aspect ratios.
+            let top_height = pair[0].rect.height.max(pair[1].rect.height);
+            let total_height = top_height + gap_y + bottom.rect.height;
+            let top = stage.y + (stage.height - total_height) * 0.5;
+            for tile in pair {
+                tile.rect.y = top + (top_height - tile.rect.height);
+            }
+            bottom.rect.y = top + top_height + gap_y;
+        }
+    }
+    tiles
 }
 
 #[cfg(test)]
@@ -310,7 +324,7 @@ mod tests {
                 if n > 1 {
                     let (a, b) = (tiles[0].rect, tiles[1].rect);
                     if area.width >= area.height {
-                        assert!(a.x + a.width + 8.0 <= b.x);
+                        assert!((b.x - (a.x + a.width) - 8.0).abs() < 0.001);
                     } else {
                         assert!(a.y + a.height + 8.0 <= b.y);
                     }
@@ -324,6 +338,33 @@ mod tests {
         }
         let tiny = stage(3.0, 5.0);
         check(tiny, &compute_tile_layout(tiny, &feeds(), &LayoutMode::AutoGrid, 8.0), 0.0);
+    }
+
+    #[test]
+    fn landscape_grid_centers_fitted_rows_with_exact_gutters() {
+        let mixed = feeds();
+        let widescreen = feeds().map(|(id, _)| (id, DEFAULT_ASPECT));
+        for area in [stage(640., 318.), stage(1160., 598.), stage(900., 800.), stage(2000., 400.)] {
+            for (peers, gap) in [(&widescreen, 8.), (&mixed, 5.)] {
+                for count in [2, 3] {
+                    let tiles = compute_tile_layout(area, &peers[..count], &LayoutMode::AutoGrid, gap);
+                    check(area, &tiles, gap);
+                    let (left, right) = (tiles[0].rect, tiles[1].rect);
+                    let left_margin = left.x - area.x;
+                    let right_margin = area.x + area.width - (right.x + right.width);
+                    assert!((left_margin - right_margin).abs() < 0.001);
+                    assert!((right.x - (left.x + left.width) - gap).abs() < 0.001);
+                    if count == 3 {
+                        let bottom = tiles[2].rect;
+                        let top_margin = left.y.min(right.y) - area.y;
+                        let bottom_margin = area.y + area.height - (bottom.y + bottom.height);
+                        assert!((top_margin - bottom_margin).abs() < 0.001);
+                        assert!((bottom.y - (left.y + left.height) - gap).abs() < 0.001);
+                        assert!((bottom.y - (right.y + right.height) - gap).abs() < 0.001);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

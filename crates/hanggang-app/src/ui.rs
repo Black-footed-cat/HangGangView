@@ -66,7 +66,7 @@ pub const RESIZE_MARGIN: f32 = 6.0;
 const TITLE: f32 = 40.0;
 const DOCK: f32 = 48.0;
 const COMPACT_BELOW: f32 = 820.;
-const MIXER_HEIGHT: f32 = 54.0;
+const MIXER_HEIGHT: f32 = 58.0;
 const DOCK_BOTTOM: f32 = 14.0;
 const GAP: f32 = 8.0;
 const CONTROL_GAP: f32 = 6.0;
@@ -318,7 +318,7 @@ fn logout_icon(p: &Painter, c: Pos2, color: Color) {
     p.line_segment([c - vec2(2., 0.), c + vec2(5., 0.)], stroke);
 }
 
-fn ghost_button(ui: &Ui, area: Rect, text: &str, leave: bool) -> bool {
+fn ghost_button(ui: &Ui, area: Rect, text: &str, leave: bool, copied: bool) -> bool {
     let p = ui.painter();
     let response = hit(ui, area, if leave { "leave" } else { "copy_invite" });
     let (fill, border, color) = match (response.hovered(), leave) {
@@ -332,6 +332,10 @@ fn ghost_button(ui: &Ui, area: Rect, text: &str, leave: bool) -> bool {
     let icon = icon_center(p, start + vec2(6.5, 0.));
     if leave {
         logout_icon(p, icon, color);
+    } else if copied {
+        p.add(egui::Shape::line(vec![
+            icon + vec2(-5., 0.), icon + vec2(-1.5, 3.5), icon + vec2(5., -3.),
+        ], Stroke::new(1.8_f32, GREEN)));
     } else {
         copy_icon(p, icon, color);
     }
@@ -409,14 +413,14 @@ fn titlebar(ui: &Ui, width: f32, view: &View, actions: &mut Vec<UiAction>) {
             status_pill(p, right + 6., drag_end, pad, &live, true);
         }
         let text = match (view.copied, compact) {
-            (true, _) => "복사됨 ✓",
+            (true, _) => "복사됨",
             (_, true) => "코드 복사",
             _ => "초대 코드 복사",
         };
-        if ghost_button(ui, copy, text, false) {
+        if ghost_button(ui, copy, text, false, view.copied) {
             actions.push(UiAction::Copy);
         }
-        if ghost_button(ui, leave, "나가기", true) {
+        if ghost_button(ui, leave, "나가기", true, false) {
             actions.push(UiAction::Leave);
         }
     }
@@ -456,24 +460,25 @@ struct LobbyLayout {
     track: Rect,
     invite: Option<Rect>,
     submit: Rect,
-    error: Rect,
+    error: Option<Rect>,
 }
 
 impl LobbyLayout {
-    fn new(screen: Rect, join: bool) -> Self {
+    fn new(screen: Rect, join: bool, has_error: bool) -> Self {
         let body = rect(0., TITLE, screen.width(), screen.height() - TITLE);
-        let ideal = if join { 414.0_f32 } else { 364.0_f32 };
-        // Compress only the four inter-section gaps on short windows.
+        let base = if join { 366.0_f32 } else { 316.0_f32 };
+        let ideal = base + if has_error { 44. } else { 0. };
+        // Compress only the three section gaps, keeping the footer spacing fixed.
         let height = ideal.min(body.height() - 2. * RESIZE_MARGIN);
-        let gap = 20. - (ideal - height) * 0.25;
+        let gap = 20. - (ideal - height) / 3.;
         let card = Rect::from_center_size(body.center(), vec2(420., height));
         let row = |y, h| rect(card.left() + 28., y, card.width() - 56., h);
-        let nickname = row(card.top() + 101. + gap, 40.);
+        let nickname = row(card.top() + 106. + gap, 40.);
         let track = row(nickname.bottom() + gap, 40.);
-        let next = track.bottom() + gap;
-        let invite = join.then(|| row(next, 40.));
-        let submit = row(invite.map_or(next, |field| field.bottom() + 10.), 42.);
-        let error = row(card.bottom() - 60., 32.);
+        let bottom = card.bottom() - 28.;
+        let error = has_error.then(|| row(bottom - 32., 32.));
+        let submit = row(error.map_or(bottom, |pill| pill.top() - 12.) - 42., 42.);
+        let invite = join.then(|| row(submit.top() - 50., 40.));
         Self { card, nickname, track, invite, submit, error }
     }
 
@@ -504,7 +509,7 @@ fn lobby_background(p: &Painter, screen: Rect, card: Rect) {
 
 fn lobby(ui: &mut Ui, screen: Rect, view: &mut View, actions: &mut Vec<UiAction>) {
     let connecting = matches!(view.room, RoomState::Connecting);
-    let mut layout = LobbyLayout::new(screen, view.lobby_join_mode);
+    let mut layout = LobbyLayout::new(screen, view.lobby_join_mode, !connecting && view.last_error.is_some());
     let mut focus_invite = false;
     if !connecting {
         let [host, join] = layout.tabs();
@@ -515,7 +520,7 @@ fn lobby(ui: &mut Ui, screen: Rect, view: &mut View, actions: &mut Vec<UiAction>
                 view.last_error = None;
             }
             view.lobby_join_mode = focus_invite;
-            layout = LobbyLayout::new(screen, view.lobby_join_mode);
+            layout = LobbyLayout::new(screen, view.lobby_join_mode, view.last_error.is_some());
             ui.ctx().request_repaint();
         }
     }
@@ -564,8 +569,8 @@ fn lobby(ui: &mut Ui, screen: Rect, view: &mut View, actions: &mut Vec<UiAction>
     if submit.clicked() || enter {
         actions.push(action);
     }
-    if let Some(message) = &view.last_error {
-        error(ui, layout.error, message, actions);
+    if let (Some(area), Some(message)) = (layout.error, &view.last_error) {
+        error(ui, area, message, actions);
     }
 }
 
@@ -983,7 +988,8 @@ fn share_dock(ui: &Ui, layout: &ShareLayout, room: &ActiveRoom, view: &View, act
     monitor_icon(p, source.left_center() + vec2(inset, 0.), color);
     chevron(p, source.right_center() - vec2(inset - 2., 0.), color);
     let title = view.selected.as_ref().map_or("창 선택", |t| t.title.as_str());
-    let text = rect(source.left() + inset + 14., source.top(), source.width() - 2. * inset - 22., source.height());
+    let text = rect(source.left() + inset + 14., source.top(),
+                    (source.width() - 2. * inset - 30.).max(16.), source.height());
     fitted(p, text, Align2::LEFT_CENTER, title, FontId::proportional(12.5), color);
 
     let quality = layout.quality;
@@ -1036,7 +1042,7 @@ impl MixerLayout {
     fn slot(&self, index: usize, count: usize) -> Rect {
         let stride = (self.close.left() - self.share.right() - CONTROL_GAP) / count as f32;
         let left = self.share.right() + CONTROL_GAP + stride * index as f32;
-        rect(left, self.share.center().y - 24., stride - CONTROL_GAP, 48.)
+        rect(left, self.share.top(), stride - CONTROL_GAP, self.share.height())
     }
 }
 
@@ -1050,11 +1056,11 @@ fn mixer_controls(slot: Rect) -> [Rect; 3] {
 
 fn mixer_slot(ui: &Ui, slot: Rect, peer: &RemotePeer, actions: &mut Vec<UiAction>) {
     let p = ui.painter();
-    let name = rect(slot.left() + 6., slot.top(), slot.width() - 54., 18.);
+    let [mute, slider, pause] = mixer_controls(slot);
+    let name = rect(slot.left() + 6., slot.top(), slot.width() - 54., mute.top() - slot.top());
     fitted(p, name, Align2::LEFT_CENTER, &peer.name, primary(12.), INK);
     p.text(pos2(slot.right() - 6., name.center().y), Align2::RIGHT_CENTER,
            format!("{:.0}%", peer.audio_volume * 100.), FontId::monospace(11.), SECONDARY);
-    let [mute, slider, pause] = mixer_controls(slot);
     mute_button(ui, mute, peer, Location::Mixer, actions);
     volume_slider(ui, slider, peer, Location::Mixer, actions);
     pause_button(ui, pause, peer, Location::Mixer, actions);
@@ -1132,11 +1138,17 @@ fn source_popup(ui: &mut Ui, area: Rect, view: &View, actions: &mut Vec<UiAction
     } else {
         "공유할 창 선택"
     };
-    let header = rect(area.left() + 16., area.top() + 10., area.width() - 100., 24.);
+    let refresh = rect(area.right() - 78. - 10., area.top() + 10., 76., 24.);
+    let header = Rect::from_min_max(
+        pos2(area.left() + 16., refresh.top()),
+        pos2(refresh.left() - CONTROL_GAP, refresh.bottom()),
+    );
     fitted(ui.painter(), header, Align2::LEFT_CENTER, title, primary(12.), SECONDARY);
-    let refresh = rect(area.right() - 78., header.top(), 68., 24.);
     let response = hit(ui, refresh, "refresh");
-    label(ui.painter(), refresh.right_center() - vec2(6., 0.), Align2::RIGHT_CENTER, "새로고침",
+    if response.hovered() {
+        framed(ui.painter(), refresh, 12, DOCK_BTN, BTN_BORDER);
+    }
+    label(ui.painter(), refresh.center(), Align2::CENTER_CENTER, "새로고침",
           11., if response.hovered() { INK } else { SECONDARY });
     if response.clicked() {
         actions.push(UiAction::Refresh);
@@ -1333,7 +1345,7 @@ mod tests {
         for screen in screens() {
             let dock = dock_rect(screen, DockMode::Mixer);
             check_stage(screen, dock);
-            assert_eq!(dock.size(), vec2((screen.width() - 16.).min(760.), 54.));
+            assert_eq!(dock.size(), vec2((screen.width() - 16.).min(760.), 58.));
             let layout = MixerLayout::new(dock);
             assert_eq!(layout.share.width(), 96.);
             assert_eq!(layout.close.width(), 60.);
@@ -1341,7 +1353,9 @@ mod tests {
                 let mut previous = layout.share;
                 for index in 0..count {
                     let slot = layout.slot(index, count);
-                    assert!(dock.contains_rect(slot));
+                    assert!(dock.shrink(6.).contains_rect(slot));
+                    assert_eq!(slot.height(), 46.);
+                    assert_eq!(slot.center().y, dock.center().y);
                     assert!(previous.right() + 5.99 <= slot.left());
                     let [mute, slider, pause] = mixer_controls(slot);
                     assert!(slider.width() - 10. >= 72.);
@@ -1383,13 +1397,16 @@ mod tests {
     }
 
     #[test]
-    fn both_lobby_tabs_reserve_errors_below_the_full_width_submit_button() {
+    fn lobby_tabs_expand_only_for_visible_errors() {
         assert!(!View::default().lobby_join_mode);
         for screen in screens() {
-            for join in [false, true] {
-                let layout = LobbyLayout::new(screen, join);
+            for (join, has_error, ideal) in [
+                (false, false, 316.), (false, true, 360.),
+                (true, false, 366.), (true, true, 410.),
+            ] {
+                let layout = LobbyLayout::new(screen, join, has_error);
                 let card = layout.card;
-                let height = if join { (screen.height() - 52.).min(414.) } else { 364. };
+                let height = (screen.height() - 52.).min(ideal);
                 assert_eq!(card.size(), vec2(420., height));
                 assert!(card.top() >= TITLE + RESIZE_MARGIN);
                 assert!(card.bottom() <= screen.bottom() - RESIZE_MARGIN);
@@ -1407,9 +1424,14 @@ mod tests {
                 }
                 assert!(layout.track.bottom() < layout.submit.top());
                 assert_eq!(layout.submit.size(), vec2(364., 42.));
-                assert!(layout.submit.bottom() < layout.error.top());
-                assert_eq!(layout.error.size(), vec2(364., 32.));
-                assert_eq!(layout.error.bottom(), card.bottom() - 28.);
+                assert_eq!(layout.error.is_some(), has_error);
+                if let Some(error) = layout.error {
+                    assert_eq!(error.top() - layout.submit.bottom(), 12.);
+                    assert_eq!(error.size(), vec2(364., 32.));
+                    assert_eq!(error.bottom(), card.bottom() - 28.);
+                } else {
+                    assert_eq!(layout.submit.bottom(), card.bottom() - 28.);
+                }
             }
         }
     }
@@ -1428,7 +1450,7 @@ mod tests {
             let _ = ctx.run(input, |ctx| output = show(ctx, &mut view));
             output.actions
         };
-        let pos = LobbyLayout::new(screen, false).tabs()[1].center();
+        let pos = LobbyLayout::new(screen, false, false).tabs()[1].center();
         let click = |pressed| Event::PointerButton {
             pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
         };

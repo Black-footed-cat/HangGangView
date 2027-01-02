@@ -310,21 +310,38 @@ fn glass_panel(
     }
     p.rect_filled(area, radius, fill);
 
-    let sheen_h = (area.height() * 0.42).min(88.0);
     let inset = 1.0_f32;
-    let top = area.top() + inset;
-    let pad_x = f32::from(radius) * 0.25;
-    let left = area.left() + pad_x;
-    let right = area.right() - pad_x;
-    if right > left && sheen_h > 4.0 {
+    let inner = area.shrink(inset);
+    let ir = (f32::from(radius) - inset).clamp(0.0, inner.width().min(inner.height()) * 0.5);
+    let sheen_h = (inner.height() * 0.42).min(84.0);
+    if inner.width() > 2.0 * ir && sheen_h > 4.0 {
+        let arc_h = ir.min(sheen_h);
+        let mut ys = [0.0, 0.08, 0.22, 0.45, 0.72, 1.0]
+            .into_iter()
+            .map(|f| arc_h * f)
+            .collect::<Vec<_>>();
+        if sheen_h > arc_h + 0.5 {
+            ys.push(sheen_h);
+        }
         let mut mesh = egui::Mesh::default();
-        mesh.colored_vertex(pos2(left, top), white(9));
-        mesh.colored_vertex(pos2(right, top), white(9));
-        mesh.colored_vertex(pos2(right, top + sheen_h), Color::TRANSPARENT);
-        mesh.colored_vertex(pos2(left, top + sheen_h), Color::TRANSPARENT);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        p.with_clip_rect(area.shrink(inset)).add(mesh);
+        for &dy in &ys {
+            let dx = if dy >= ir || ir <= 0.0 {
+                0.0
+            } else {
+                let d = ir - dy;
+                (ir - (ir * ir - d * d).max(0.0).sqrt()).max(0.0)
+            };
+            let a = (9.0 * (1.0 - dy / sheen_h).clamp(0.0, 1.0)).round() as u8;
+            let color = white(a);
+            mesh.colored_vertex(pos2(inner.left() + dx, inner.top() + dy), color);
+            mesh.colored_vertex(pos2(inner.right() - dx, inner.top() + dy), color);
+        }
+        for row in 0..(ys.len() as u32).saturating_sub(1) {
+            let i = row * 2;
+            mesh.add_triangle(i, i + 1, i + 3);
+            mesh.add_triangle(i, i + 3, i + 2);
+        }
+        p.with_clip_rect(inner).add(mesh);
     }
 
     outline(p, area, radius, border);
@@ -858,7 +875,7 @@ fn lobby(ui: &mut Ui, screen: Rect, view: &mut View, actions: &mut Vec<UiAction>
         let enter = invite.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         ("join", "입장하기", UiAction::Join, enter)
     } else {
-        ("host", "방 만들기", UiAction::Host, false)
+        ("host", "방 열기", UiAction::Host, false)
     };
 
     let submit = hit(ui, layout.submit, id);

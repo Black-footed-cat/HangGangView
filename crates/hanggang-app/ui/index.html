@@ -775,7 +775,21 @@
   }
   body.demo-mode .source-grid { max-height: min(460px, calc(100vh - 296px)); }
   .monitor-warning { color: var(--amber); font-size: 11.5px; }
-  #dockAudio:disabled { cursor: default; color: var(--muted); background: transparent; }
+  #dockAudio span { max-width: clamp(64px, calc(100vw - 740px), 120px); overflow: hidden; text-overflow: ellipsis; }
+  .audio-source {
+    display: flex; align-items: center; gap: 8px; margin-bottom: 10px; width: 468px;
+    background: var(--raised); border: 1px solid var(--hairline); border-radius: 11px;
+    padding: 5px 8px 5px 12px; font-size: 12.5px; font-weight: 500; color: var(--ink);
+  }
+  .audio-source > svg { color: var(--mint); }
+  .audio-source select {
+    flex: 1; min-width: 0; height: 30px; margin-left: 12px; padding: 0 8px;
+    background: var(--surface-deep); color: var(--ink); color-scheme: dark; cursor: pointer;
+    border: 1px solid var(--hairline-strong); border-radius: 7px; font: inherit; text-overflow: ellipsis;
+  }
+  .audio-source select:focus-visible { outline: 2px solid var(--mint); }
+  .audio-source:not([hidden]) + .source-grid { max-height: min(460px, calc(100vh - 260px)); }
+  body.demo-mode .audio-source:not([hidden]) + .source-grid { max-height: min(460px, calc(100vh - 348px)); }
   .source-empty { padding: 28px 0; text-align: center; color: var(--secondary); }
   .source-card {
     border-radius: 13px; overflow: hidden; cursor: pointer;
@@ -1033,6 +1047,8 @@
     bitrateMbps: "0.0",
     uploadMbps: null,
     gameAudio: true,
+    audioSourcePid: 0,
+    audioSourceTitle: "",
     masterMuted: false,
     activeReceivers: 0,
     selectedIsMonitor: false,
@@ -1074,10 +1090,10 @@
     windows: [
       { id: 5, title: "모니터 1 · 주 화면 (2560×1440)", exe: "전체 모니터", isMonitor: true, theme: "streets" },
       { id: 6, title: "모니터 2 (1920×1080)", exe: "전체 모니터", isMonitor: true, theme: "map" },
-      { id: 1, title: "EscapeFromTarkov", exe: "EscapeFromTarkov.exe", game: true, theme: "customs" },
-      { id: 2, title: "VALORANT", exe: "VALORANT-Win64.exe", game: true, theme: "labs" },
-      { id: 3, title: "Tarkov Map · Customs", exe: "msedge.exe", game: false, theme: "map" },
-      { id: 4, title: "Discord", exe: "Discord.exe", game: false, theme: "streets" },
+      { id: 1, pid: 1001, title: "EscapeFromTarkov", exe: "EscapeFromTarkov.exe", game: true, theme: "customs" },
+      { id: 2, pid: 1002, title: "VALORANT", exe: "VALORANT-Win64.exe", game: true, theme: "labs" },
+      { id: 3, pid: 1003, title: "Tarkov Map · Customs", exe: "msedge.exe", game: false, theme: "map" },
+      { id: 4, pid: 1004, title: "Discord", exe: "Discord.exe", game: false, theme: "streets" },
     ],
     peers: [
       { id: "minsu", name: "민수", rtt: 11, path: "direct", fps: 60, res: "1440p", volume: 80, muted: false, paused: false, videoLive: true, theme: "customs" },
@@ -1974,6 +1990,11 @@
     };
     byId("dockQuality").onclick = () => setDockMode(state.dockMode === "quality" ? "share" : "quality");
     byId("dockAudio").onclick = () => {
+      if (state.selectedIsMonitor) {
+        if (state.dockMode !== "source") byId("dockSource").click();
+        byId("audioSource").focus();
+        return;
+      }
       if (isNative) return postAction("toggleAudio");
       state.gameAudio = !state.gameAudio;
       renderDock();
@@ -2012,6 +2033,7 @@
 
   function updateThumbs(thumbMap) {
     thumbCache = Object.create(null);
+    if (hideSourceThumbs()) return;
     for (const [id, dataUrl] of Object.entries(thumbMap)) {
       if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/png;base64,")) {
         thumbCache[id] = dataUrl;
@@ -2048,12 +2070,33 @@
       if (!isNative) {
         state.selectedWindowId = hwnd;
         state.selectedIsMonitor = isMonitor;
+        if (!isMonitor) {
+          state.audioSourcePid = 0;
+          state.audioSourceTitle = "";
+        }
       }
       setDockMode("share", { selected: true });
       if (isNative) postAction("selectWindow", isMonitor ? { hwnd, isMonitor } : { hwnd });
       else paintSelfPreview();
     };
     return card;
+  }
+
+  function renderAudioSources() {
+    const select = byId("audioSource");
+    select.parentElement.hidden = !state.selectedIsMonitor;
+    if (!state.selectedIsMonitor) return;
+    const sources = new Map([[0, "게임 소리 없음"]]);
+    for (const win of state.windows) {
+      if (win.isMonitor || !Number.isInteger(win.pid) || win.pid <= 0 || sources.has(win.pid)) continue;
+      const label = win.exe && win.title && win.exe !== win.title ? win.exe + " · " + win.title : win.exe || win.title;
+      sources.set(win.pid, label);
+    }
+    syncRows(select, [...sources], () => document.createElement("option"), (option, [pid, label]) => {
+      option.value = String(pid);
+      setText(option, label);
+    }, ([pid]) => String(pid));
+    select.value = String(sources.has(state.audioSourcePid) && state.gameAudio ? state.audioSourcePid : 0);
   }
 
   function renderSourcePicker(pop) {
@@ -2065,12 +2108,28 @@
             <span class="monitor-warning">모니터 공유 · 바탕화면 노출 주의</span>
             <button class="ghost-btn" id="btnRefreshWin" style="height:24px;font-size:11.5px;">새로고침</button>
           </div>
+          <label class="audio-source" hidden>
+            ${ICONS.speakerOn}게임 소리
+            <select id="audioSource" aria-label="게임 소리를 공유할 창"></select>
+          </label>
           <div class="source-grid"></div>
           <div class="source-empty">공유할 수 있는 창이나 모니터가 없습니다</div>
         </div>
       `));
       byId("btnRefreshWin").onclick = () => postAction("refreshWindows");
+      byId("audioSource").onchange = e => {
+        const pid = Number(e.target.value);
+        if (isNative) postAction("selectAudioSource", { pid });
+        else {
+          const win = state.windows.find(w => !w.isMonitor && w.pid === pid);
+          state.audioSourcePid = pid;
+          state.audioSourceTitle = win?.exe || win?.title || "";
+          if (pid) state.gameAudio = true;
+          renderDock();
+        }
+      };
     }
+    renderAudioSources();
     const warning = pop.querySelector(".monitor-warning");
     const hideThumbsForPrivacy = hideSourceThumbs();
     warning.hidden = !hideThumbsForPrivacy && !state.windows.some(w => w.isMonitor);
@@ -2088,7 +2147,7 @@
       setText(tag, win.isMonitor ? "모니터" : "게임");
       setText(card.querySelector(".source-title"), win.title);
       setText(card.querySelector(".source-exe"), win.exe);
-      card.title = win.isMonitor ? `${win.title} · 게임음 없이 공유` : win.title;
+      card.title = win.isMonitor ? `${win.title} · 게임 소리 별도 선택` : win.title;
     }, sourceKey);
   }
 
@@ -2210,9 +2269,14 @@
       byId("dockView").classList.toggle("active", state.dockMode === "view");
       byId("dockView").setAttribute("aria-expanded", String(state.dockMode === "view"));
       const audio = byId("dockAudio");
-      audio.disabled = state.selectedIsMonitor;
-      audio.title = audio.disabled ? "모니터 공유에서는 게임음이 꺼집니다" : "선택한 창의 게임음 공유";
-      audio.classList.toggle("mint", !audio.disabled && state.gameAudio);
+      const monitor = state.selectedIsMonitor;
+      const enabled = state.gameAudio && (!monitor || state.audioSourcePid > 0);
+      const label = enabled ? state.audioSourceTitle : "게임 소리 없음";
+      setText(audio.querySelector("span"), monitor ? label : "게임음");
+      audio.title = monitor ? "게임 소리 선택 · " + label : "선택한 창의 게임음 공유";
+      audio.setAttribute("aria-label", audio.title);
+      audio.classList.toggle("mint", enabled);
+      audio.classList.toggle("active", monitor && state.dockMode === "source");
       byId("dockPreview").classList.toggle("active", state.selfPreview && state.live);
     }
     if (state.dockMode === "source") renderSourcePicker(pop);
@@ -2409,7 +2473,10 @@
       for (const id of gainPendingUntil.keys()) if (!ids.has(id)) gainPendingUntil.delete(id);
     }
     if (drag) delete patch[drag.key];
+    const wasPrivate = hideSourceThumbs();
     Object.assign(state, patch);
+    if (hideSourceThumbs()) thumbCache = Object.create(null);
+    else if (wasPrivate && state.dockMode === "source" && state.mode === "room") postAction("refreshWindows");
     if (patch.pipMode === false) state.pipPeerId = null;
     if (patch.windows) {
       const ids = new Set(state.windows.map(sourceKey));

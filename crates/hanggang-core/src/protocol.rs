@@ -52,6 +52,8 @@ pub enum ControlMessage {
         room_secret: [u8; 16],
         peer_name: String,
         addr: EndpointAddr,
+        #[serde(default)]
+        audio_subscriptions: bool,
     },
     Welcome {
         peers: Vec<PeerDirectoryEntry>,
@@ -59,6 +61,8 @@ pub enum ControlMessage {
         host_name: String,
         #[serde(default)]
         squad_name: String,
+        #[serde(default)]
+        audio_subscriptions: bool,
     },
     Reject { reason: String },
     PeerJoined(PeerDirectoryEntry),
@@ -72,6 +76,7 @@ pub enum ControlMessage {
     },
     RequestKeyframe,
     SetVideoPaused { paused: bool },
+    SetAudioPaused { paused: bool },
     Ping { nonce: u64, sent_ms: u64 },
     Pong { nonce: u64, sent_ms: u64 },
     /// Wire compatibility with older hanggangview/1 clients; ignored on receipt.
@@ -247,8 +252,19 @@ mod tests {
     #[test]
     fn legacy_welcome_uses_ticket_metadata() {
         let msg: ControlMessage = serde_json::from_str(r#"{"Welcome":{"peers":[]}}"#).unwrap();
-        assert!(matches!(msg, ControlMessage::Welcome { host_name, squad_name, .. }
+        assert!(matches!(msg, ControlMessage::Welcome { host_name, squad_name, audio_subscriptions: false, .. }
             if host_name.is_empty() && squad_name.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn audio_pause_control_round_trips_independently_of_video() {
+        for paused in [true, false] {
+            let mut wire = Vec::new();
+            write_control(&mut wire, &ControlMessage::SetAudioPaused { paused }).await.unwrap();
+            assert!(matches!(read_control(&mut wire.as_slice()).await,
+                Ok(ControlMessage::SetAudioPaused { paused: value }) if value == paused));
+        }
+        assert!(decode_control(br#"{"SetAudioPaused":{}}"#).is_err());
     }
 
     #[test]

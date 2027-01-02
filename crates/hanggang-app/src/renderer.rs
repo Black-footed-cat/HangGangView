@@ -5,6 +5,7 @@ use std::{
     collections::{hash_map::Entry, HashMap},
     mem::size_of_val,
     ptr, slice,
+    sync::{Arc, Weak},
 };
 
 use crate::config::VideoFit;
@@ -169,7 +170,6 @@ fn fit_uv_transform(tw: f32, th: f32, sw: u32, sh: u32, fit: VideoFit) -> [f32; 
 struct Planes {
     width: u32,
     height: u32,
-    _texture: ID3D11Texture2D,
     luma: ID3D11ShaderResourceView,
     chroma: ID3D11ShaderResourceView,
 }
@@ -180,7 +180,6 @@ fn nv12_planes(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Result<Plane
     Ok(Planes {
         width: desc.Width,
         height: desc.Height,
-        _texture: texture.clone(),
         luma: view(device, texture, DXGI_FORMAT_R8_UNORM)?,
         chroma: view(device, texture, DXGI_FORMAT_R8G8_UNORM)?,
     })
@@ -233,6 +232,11 @@ pub fn is_device_lost(err: &anyhow::Error) -> bool {
     })
 }
 
+struct CachedPlanes {
+    texture: Weak<ID3D11Texture2D>,
+    views: Option<Planes>,
+}
+
 pub struct D3dRenderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -244,7 +248,7 @@ pub struct D3dRenderer {
     tile: Program,
     tile_geometry: DynamicBuffer,
     last_geometry: [[f32; 4]; 2],
-    planes: HashMap<usize, Result<Planes, ID3D11Texture2D>>,
+    planes: HashMap<usize, CachedPlanes>,
     chain: IDXGISwapChain1,
     dcomp: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
@@ -391,7 +395,7 @@ impl D3dRenderer {
 
     pub fn render_video_tiles(
         &mut self,
-        tiles: &[(TileRect, &ID3D11Texture2D)],
+        tiles: &[(TileRect, &Arc<ID3D11Texture2D>)],
         scale_factor: f32,
         fit: VideoFit,
     ) -> Result<Vec<usize>> {
@@ -402,7 +406,9 @@ impl D3dRenderer {
         }
         let ctx = &self.context;
         let (width, height) = self.dimensions;
-        self.planes.retain(|key, _| tiles.iter().any(|(_, t)| t.as_raw() as usize == *key));
+        // Both ring slots keep their SRVs across alternating draws. A weak
+        // owner neither pins a retired surface nor counts as a reader.
+        self.planes.retain(|_, cached| cached.texture.strong_count() > 0);
         unsafe {
             ctx.OMSetRenderTargets(Some(std::slice::from_ref(&self.target)), None);
             ctx.ClearRenderTargetView(
@@ -422,22 +428,22 @@ impl D3dRenderer {
             ctx.IASetInputLayout(None);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             for (index, &(r, tex)) in tiles.iter().enumerate() {
-                let key = tex.as_raw() as usize;
+                let key = tex.as_ref().as_raw() as usize;
                 let planes = match self.planes.entry(key) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
                         let planes = match nv12_planes(&self.device, tex) {
-                            Ok(views) => Ok(views),
+                            Ok(views) => Some(views),
                             Err(error) if is_device_lost(&error) => return Err(error),
                             Err(error) => {
                                 tracing::warn!(%error, texture = key, "skipping unsupported NV12 tile");
-                                Err(tex.clone())
+                                None
                             }
                         };
-                        entry.insert(planes)
+                        entry.insert(CachedPlanes { texture: Arc::downgrade(tex), views: planes })
                     }
                 };
-                let Ok(views) = planes else { continue };
+                let Some(views) = &planes.views else { continue };
                 let vp = tile_viewport(r);
                 let geometry = [
                     [vp.Width, vp.Height, 13.0 * scale_factor, 0.0],

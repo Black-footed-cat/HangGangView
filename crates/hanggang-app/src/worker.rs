@@ -36,6 +36,12 @@ impl Worker {
         })
     }
 
+    pub fn wake(&self) {
+        if let Some(handle) = &self.thread {
+            handle.thread().unpark();
+        }
+    }
+
     pub fn finished(&self) -> bool {
         self.thread.as_ref().is_some_and(JoinHandle::is_finished)
     }

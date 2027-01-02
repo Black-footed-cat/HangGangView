@@ -54,6 +54,7 @@ pub enum NetCommand {
     SendVideoFrame(VideoFramePacket),
     SendAudioPacket(AudioFramePacket),
     SetPeerVideoPaused { peer_id: PeerId, paused: bool },
+    SetPeerAudioPaused { peer_id: PeerId, paused: bool },
     RequestKeyframe { peer_id: PeerId },
 }
 
@@ -86,6 +87,7 @@ pub enum NetEvent {
     KeyframeRequested,
     VideoCongested,
     ActiveVideoReceiversChanged(usize),
+    ActiveAudioReceiversChanged(usize),
     VideoUploadMbps(f32),
 }
 
@@ -229,7 +231,8 @@ async fn session_once(
             command = commands.recv() => match command {
                 Some(cmd @ NetCommand::UpdateLocalStreamMeta { .. }) => meta = stream_meta(cmd),
                 Some(NetCommand::SendVideoFrame(_) | NetCommand::SendAudioPacket(_)
-                    | NetCommand::SetPeerVideoPaused { .. } | NetCommand::RequestKeyframe { .. }) => {}
+                    | NetCommand::SetPeerVideoPaused { .. } | NetCommand::SetPeerAudioPaused { .. }
+                    | NetCommand::RequestKeyframe { .. }) => {}
                 other => return Ok(other),
             }
         }
@@ -245,6 +248,7 @@ async fn session_once(
         *ticket = current;
     }
     let had_receivers = room.peers.values().any(|peer| !peer.paused);
+    let had_audio_receivers = room.peers.values().any(|peer| !peer.audio_paused);
     if result.is_ok() {
         room.close_intentionally();
     }
@@ -252,10 +256,14 @@ async fn session_once(
     if had_receivers {
         events.send(NetEvent::ActiveVideoReceiversChanged(0)).await?;
     }
+    if had_audio_receivers {
+        events.send(NetEvent::ActiveAudioReceiversChanged(0)).await?;
+    }
     result
 }
 
 struct Link {
+    audio_subscriptions: bool,
     conn: Connection,
     send: SendStream,
     recv: RecvStream,
@@ -271,8 +279,8 @@ impl Link {
         let (mut send, mut recv) = conn.open_bi().await?;
         write_control(&mut send, hello).await?;
         match read_control(&mut recv).await? {
-            ControlMessage::Welcome { peers, host_name, squad_name } => {
-                Ok((Self { conn, send, recv }, peers, host_name, squad_name))
+            ControlMessage::Welcome { peers, host_name, squad_name, audio_subscriptions } => {
+                Ok((Self { conn, send, recv, audio_subscriptions }, peers, host_name, squad_name))
             }
             ControlMessage::Reject { reason } => Err(SessionError::Rejected(reason).into()),
             _ => bail!("expected Welcome"),
@@ -315,11 +323,13 @@ async fn accept_peer(
     let conn = incoming.await?;
     let id = PeerId(conn.remote_id().to_string());
     let (send, recv) = conn.accept_bi().await?;
-    let mut link = Link { conn, send, recv };
-    let ControlMessage::Hello { room_secret, peer_name, addr } = read_control(&mut link.recv).await?
+    let mut link = Link { conn, send, recv, audio_subscriptions: false };
+    let ControlMessage::Hello { room_secret, peer_name, addr, audio_subscriptions } =
+        read_control(&mut link.recv).await?
     else {
         bail!("expected Hello");
     };
+    link.audio_subscriptions = audio_subscriptions;
     if room_secret != secret || addr.id != link.conn.remote_id() || id == self_id {
         link.reject("invalid invitation or identity").await?;
         return Ok(None);
@@ -421,6 +431,8 @@ struct Peer {
     video: Arc<VideoQueue>,
     delivery: VideoDelivery,
     paused: bool,
+    audio_paused: bool,
+    audio_subscriptions: bool,
 }
 
 impl Peer {
@@ -601,6 +613,7 @@ impl Room {
 
     fn hello(&self) -> ControlMessage {
         ControlMessage::Hello {
+            audio_subscriptions: true,
             room_secret: self.secret,
             peer_name: self.nickname.clone(),
             addr: self.endpoint.addr(),
@@ -739,6 +752,7 @@ impl Room {
                 Vec::new()
             };
             ControlMessage::Welcome {
+                audio_subscriptions: true,
                 peers,
                 host_name: if self.is_host() { self.nickname.clone() } else { String::new() },
                 squad_name: self.squad_name.clone(),
@@ -789,6 +803,8 @@ impl Room {
             video,
             delivery: VideoDelivery::default(),
             paused: false,
+            audio_paused: false,
+            audio_subscriptions: link.audio_subscriptions,
         };
         if let Some(msg) = welcome {
             peer.send(msg);
@@ -808,12 +824,19 @@ impl Room {
             let _ = updates.send(Update { id: peer_id, connection, message: None }).await;
             Ok(None)
         });
-        self.receivers_changed().await?;
+        self.video_receivers_changed().await?;
+        self.audio_receivers_changed().await?;
         self.events.send(NetEvent::KeyframeRequested).await?;
         Ok(())
     }
 
-    async fn receivers_changed(&self) -> Result<()> {
+    async fn audio_receivers_changed(&self) -> Result<()> {
+        let count = self.peers.values().filter(|peer| !peer.audio_paused).count();
+        self.events.send(NetEvent::ActiveAudioReceiversChanged(count)).await?;
+        Ok(())
+    }
+
+    async fn video_receivers_changed(&self) -> Result<()> {
         let count = self.peers.values().filter(|peer| !peer.paused).count();
         self.events.send(NetEvent::ActiveVideoReceiversChanged(count)).await?;
         Ok(())
@@ -919,7 +942,8 @@ impl Room {
             self.prune_directory(|id| id != &peer_id);
         }
         self.events.send(NetEvent::PeerDisconnected { peer_id }).await?;
-        self.receivers_changed().await?;
+        self.video_receivers_changed().await?;
+        self.audio_receivers_changed().await?;
         if let Some(entry) = probe {
             let task = self.tasks.spawn(dial_peer(
                 self.endpoint.clone(), entry, self.hello(), HOST_PROBE_TIMEOUT,
@@ -961,10 +985,14 @@ impl Room {
                 peer.paused = paused;
                 peer.video.queue().clear();
                 peer.delivery.waiting_for_idr = true;
-                self.receivers_changed().await?;
+                self.video_receivers_changed().await?;
                 if !paused {
                     self.events.send(NetEvent::KeyframeRequested).await?;
                 }
+            }
+            ControlMessage::SetAudioPaused { paused } => {
+                peer.audio_paused = paused;
+                self.audio_receivers_changed().await?;
             }
             ControlMessage::Ping { nonce, sent_ms } => {
                 peer.send(ControlMessage::Pong { nonce, sent_ms });
@@ -1011,9 +1039,15 @@ impl Room {
             NetCommand::SendAudioPacket(packet) => {
                 let bytes = packet.encode_to_bytes();
                 if !bytes.is_empty() {
-                    for peer in self.peers.values() {
+                    for peer in self.peers.values().filter(|peer| !peer.audio_paused) {
                         let _ = peer.conn.send_datagram(bytes.clone());
                     }
+                }
+            }
+            NetCommand::SetPeerAudioPaused { peer_id, paused } => {
+                // Legacy readers close the link on unrecognized control variants.
+                if let Some(peer) = self.peers.get(&peer_id).filter(|p| p.audio_subscriptions) {
+                    peer.send(ControlMessage::SetAudioPaused { paused });
                 }
             }
             NetCommand::SetPeerVideoPaused { peer_id, paused } => {
@@ -1041,7 +1075,7 @@ async fn run_peer(
     mut outbound: mpsc::Receiver<ControlMessage>,
     frames: Arc<VideoQueue>,
 ) -> Result<()> {
-    let Link { conn, mut send, recv } = link;
+    let Link { conn, mut send, recv, .. } = link;
     tokio::select! {
         result = receive_control(recv, conn.stable_id(), id, updates) => result,
         result = async {
@@ -1267,6 +1301,49 @@ mod tests {
             tokio::join!(connected(&mut a_rx, &b_id), connected(&mut b_rx, &a_id));
         })).await;
         Ok([(host, events), (a, a_rx), (b, b_rx)])
+    }
+
+    #[tokio::test]
+    async fn audio_subscriptions_gate_each_datagram_and_count_listeners() -> Result<()> {
+        async fn audio_count(events: &mut mpsc::Receiver<NetEvent>) -> usize {
+            loop {
+                if let NetEvent::ActiveAudioReceiversChanged(count) = events.recv().await.unwrap() {
+                    return count;
+                }
+            }
+        }
+        async fn audio_seq(events: &mut mpsc::Receiver<NetEvent>) -> u32 {
+            loop {
+                if let NetEvent::AudioPacketReceived { packet, .. } = events.recv().await.unwrap() {
+                    return packet.seq;
+                }
+            }
+        }
+        let [(mut host, mut events), (mut a, mut a_rx), (mut b, mut b_rx)] = local_mesh().await?;
+        let host_id = host.self_id.clone();
+        let pause = |paused| NetCommand::SetPeerAudioPaused { peer_id: host_id.clone(), paused };
+        let packet = |seq| NetCommand::SendAudioPacket(AudioFramePacket {
+            channels: 2, sample_rate_khz: 48, seq, samples_per_channel: 1,
+            payload: Bytes::from_static(b"audio"),
+        });
+        assert_eq!(timeout(HANDSHAKE_TIMEOUT, audio_count(&mut events)).await?, 1);
+        assert_eq!(timeout(HANDSHAKE_TIMEOUT, audio_count(&mut events)).await?, 2);
+        a.command(pause(true));
+        assert_eq!(drive(&mut host, audio_count(&mut events)).await, 1);
+        assert!(!host.peers[&a.self_id].paused);
+        host.command(packet(1));
+        assert_eq!(timeout(HANDSHAKE_TIMEOUT, audio_seq(&mut b_rx)).await?, 1);
+        b.command(pause(true));
+        assert_eq!(drive(&mut host, audio_count(&mut events)).await, 0);
+        host.command(packet(2));
+        a.command(pause(false));
+        assert_eq!(drive(&mut host, audio_count(&mut events)).await, 1);
+        host.command(packet(3));
+        assert_eq!(timeout(HANDSHAKE_TIMEOUT, audio_seq(&mut a_rx)).await?, 3);
+        host.remove(a.self_id.clone()).await?;
+        assert_eq!(timeout(HANDSHAKE_TIMEOUT, audio_count(&mut events)).await?, 0);
+        assert!(timeout(Duration::from_millis(100), audio_seq(&mut b_rx)).await.is_err());
+        Ok(())
     }
 
     // Stop at the disconnect update, before Room::run can process any probe result.

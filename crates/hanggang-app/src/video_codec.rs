@@ -1,7 +1,7 @@
 //! H.264 access units travel in Annex B format. The encoder owns its input
 //! surfaces until ProcessInput transfers them to the MFT. Decoders copy out
 //! before releasing the sample, including the slice of a DXVA texture array.
-use std::{collections::VecDeque, mem::ManuallyDrop, ptr, slice};
+use std::{collections::VecDeque, mem::ManuallyDrop, ptr, slice, sync::Arc};
 
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
@@ -60,7 +60,12 @@ fn nv12(device: &ID3D11Device, preset: StreamPreset, bind: u32) -> Result<ID3D11
     texture.context("NV12 texture")
 }
 
+type OutputSurface = (Arc<ID3D11Texture2D>, ID3D11VideoProcessorOutputView);
+
 struct GpuBgraToNv12 {
+    input_view: Option<(usize, ID3D11VideoProcessorInputView)>,
+    outputs: [Option<OutputSurface>; 2],
+    next: usize,
     source: (u32, u32),
     device: ID3D11VideoDevice,
     context: ID3D11VideoContext,
@@ -113,36 +118,73 @@ impl GpuBgraToNv12 {
             context.VideoProcessorSetOutputColorSpace(&processor,
                 &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) });
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-            Ok(Self { source, device, context, enumerator, processor })
+            Ok(Self {
+                source, device, context, enumerator, processor,
+                input_view: None, outputs: [None, None], next: 0,
+            })
         }
     }
 
-    fn convert(&self, input: &ID3D11Texture2D, output: &ID3D11Texture2D) -> Result<()> {
-        let mut src = None;
-        let mut dst = None;
-        let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D, ..Default::default()
-        };
-        let output_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+    fn output(&self, device: &ID3D11Device, preset: StreamPreset) -> Result<OutputSurface> {
+        let bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        let texture = nv12(device, preset, bind.0 as u32)?;
+        let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D, ..Default::default()
         };
+        let mut view = None;
         unsafe {
-            self.device.CreateVideoProcessorInputView(input, &self.enumerator, &input_desc, Some(&mut src))?;
-            self.device.CreateVideoProcessorOutputView(output, &self.enumerator, &output_desc, Some(&mut dst))?;
-            let dst = dst.context("video processor output view")?;
-            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                Enable: true.into(), pInputSurface: ManuallyDrop::new(src), ..Default::default()
+            self.device.CreateVideoProcessorOutputView(&texture, &self.enumerator, &desc, Some(&mut view))?;
+        }
+        Ok((Arc::new(texture), view.context("video processor output view")?))
+    }
+
+    fn convert(
+        &mut self, device: &ID3D11Device, preset: StreamPreset, input: &ID3D11Texture2D,
+        retained: bool,
+    ) -> Result<Option<Arc<ID3D11Texture2D>>> {
+        let key = input.as_raw() as usize;
+        if self.input_view.as_ref().is_none_or(|(cached, _)| *cached != key) {
+            let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D, ..Default::default()
             };
-            let result = self.context.VideoProcessorBlt(&self.processor, &dst, 0, slice::from_ref(&stream));
+            let mut view = None;
+            unsafe {
+                self.device.CreateVideoProcessorInputView(input, &self.enumerator, &desc, Some(&mut view))?;
+            }
+            self.input_view = Some((key, view.context("video processor input view")?));
+        }
+        let fresh;
+        let (texture, dst) = if retained {
+            // A DXGI MFT can keep its own COM reference after ProcessInput.
+            fresh = self.output(device, preset)?;
+            &fresh
+        } else {
+            // Publication and drawing each hold an Arc. Never overwrite either
+            // surface if the UI is more than a frame behind.
+            let Some(index) = [self.next, self.next ^ 1].into_iter().find(|&i| {
+                self.outputs[i].as_ref().is_none_or(|(tex, _)| Arc::strong_count(tex) == 1)
+            }) else { return Ok(None) };
+            if self.outputs[index].is_none() {
+                self.outputs[index] = Some(self.output(device, preset)?);
+            }
+            self.next = index ^ 1;
+            self.outputs[index].as_ref().context("NV12 ring surface")?
+        };
+        let (_, src) = self.input_view.as_ref().context("video processor input view")?;
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(), pInputSurface: ManuallyDrop::new(Some(src.clone())), ..Default::default()
+        };
+        unsafe {
+            let result = self.context.VideoProcessorBlt(&self.processor, dst, 0, slice::from_ref(&stream));
             ManuallyDrop::drop(&mut stream.pInputSurface);
             result?;
         }
-        Ok(())
+        Ok(Some(texture.clone()))
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Direction { Encode, Decode }
+enum Direction { Encode(u32), Decode }
 
 fn enumerate(kind: Direction, hardware: bool) -> Result<Vec<IMFActivate>> {
     let flags = if hardware {
@@ -152,7 +194,7 @@ fn enumerate(kind: Direction, hardware: bool) -> Result<Vec<IMFActivate>> {
     };
     let filter = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
     let (category, input, output) = match kind {
-        Direction::Encode => (MFT_CATEGORY_VIDEO_ENCODER, None, Some(ptr::from_ref(&filter))),
+        Direction::Encode(_) => (MFT_CATEGORY_VIDEO_ENCODER, None, Some(ptr::from_ref(&filter))),
         Direction::Decode => (MFT_CATEGORY_VIDEO_DECODER, Some(ptr::from_ref(&filter)), None),
     };
     let mut array = ptr::null_mut();
@@ -195,8 +237,8 @@ fn image_bytes(preset: StreamPreset) -> u32 {
     preset.width() * preset.height() * 3 / 2
 }
 
-fn property(api: &ICodecAPI, key: &GUID, value: impl Into<VARIANT>) {
-    unsafe { let _ = api.SetValue(key, &value.into()); }
+fn property(api: &ICodecAPI, key: &GUID, value: impl Into<VARIANT>) -> bool {
+    unsafe { api.SetValue(key, &value.into()).is_ok() }
 }
 
 pub fn scaled_bitrate_kbps(preset: StreamPreset, receivers: usize) -> u32 {
@@ -208,8 +250,10 @@ pub fn scaled_bitrate_kbps(preset: StreamPreset, receivers: usize) -> u32 {
     }
 }
 
-fn configure_encoder(mft: &IMFTransform, preset: StreamPreset) -> Result<()> {
-    let bitrate = preset.bitrate_kbps() * 1000;
+fn configure_encoder_with_bitrate(
+    mft: &IMFTransform, preset: StreamPreset, bitrate_kbps: u32,
+) -> Result<()> {
+    let bitrate = bitrate_kbps * 1000;
     if let Ok(api) = mft.cast::<ICodecAPI>() {
         property(&api, &CODECAPI_AVLowLatencyMode, true);
         property(&api, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32);
@@ -229,7 +273,7 @@ fn configure_encoder(mft: &IMFTransform, preset: StreamPreset) -> Result<()> {
 fn select_output(mft: &IMFTransform, kind: Direction) -> Result<()> {
     let wanted = match kind {
         Direction::Decode => MFVideoFormat_NV12,
-        Direction::Encode => MFVideoFormat_H264,
+        Direction::Encode(_) => MFVideoFormat_H264,
     };
     unsafe {
         for index in 0..64 {
@@ -341,7 +385,7 @@ impl Transform {
                 mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize).is_ok()
             }).cloned();
             match kind {
-                Direction::Encode => configure_encoder(&mft, preset)?,
+                Direction::Encode(kbps) => configure_encoder_with_bitrate(&mft, preset, kbps)?,
                 Direction::Decode => {
                     if let Ok(api) = mft.cast::<ICodecAPI>() {
                         property(&api, &CODECAPI_AVLowLatencyMode, true);
@@ -604,7 +648,8 @@ struct CpuBgraToNv12 {
     source: (u32, u32),
     staging: ID3D11Texture2D,
     pixels: Vec<u8>,
-    preview: Option<ID3D11Texture2D>,
+    previews: [Option<Arc<ID3D11Texture2D>>; 2],
+    preview_unavailable: bool,
 }
 
 impl CpuBgraToNv12 {
@@ -619,22 +664,17 @@ impl CpuBgraToNv12 {
         };
         let mut staging = None;
         unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
-        let preview = match nv12(device, preset, D3D11_BIND_SHADER_RESOURCE.0 as u32) {
-            Ok(texture) => Some(texture),
-            Err(error) if crate::renderer::is_device_lost(&error) => return Err(error),
-            Err(error) => {
-                tracing::warn!(%error, "NV12 preview unavailable, continuing software encode");
-                None
-            }
-        };
         Ok(Self {
             source, staging: staging.context("BGRA staging")?,
-            pixels: vec![0; image_bytes(preset) as usize], preview,
+            pixels: vec![0; image_bytes(preset) as usize],
+            previews: [None, None], preview_unavailable: false,
         })
     }
 
-    fn convert(&mut self, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D,
-               preset: StreamPreset) -> Result<IMFSample> {
+    fn convert(
+        &mut self, device: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D,
+        preset: StreamPreset, preview_needed: bool,
+    ) -> Result<Option<Arc<ID3D11Texture2D>>> {
         let region = D3D11_BOX {
             left: 0, top: 0, front: 0, right: self.source.0, bottom: self.source.1, back: 1,
         };
@@ -647,20 +687,93 @@ impl CpuBgraToNv12 {
             let data = slice::from_raw_parts(map.pData.cast::<u8>(), len);
             bgra_to_nv12(data, pitch, self.source, &mut self.pixels, preset.width(), preset.height());
             ctx.Unmap(&self.staging, 0);
-            if let Some(preview) = &self.preview {
-                ctx.UpdateSubresource(preview, 0, None, self.pixels.as_ptr().cast(), preset.width(), 0);
+        }
+        if !preview_needed || self.preview_unavailable {
+            return Ok(None);
+        }
+        let Some(slot) = self.previews.iter_mut().find(|slot| {
+            slot.as_ref().is_none_or(|tex| Arc::strong_count(tex) == 1)
+        }) else { return Ok(None) };
+        if slot.is_none() {
+            match nv12(device, preset, D3D11_BIND_SHADER_RESOURCE.0 as u32) {
+                Ok(texture) => *slot = Some(Arc::new(texture)),
+                Err(error) if crate::renderer::is_device_lost(&error) => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "NV12 preview unavailable, continuing software encode");
+                    self.preview_unavailable = true;
+                    return Ok(None);
+                }
             }
         }
-        memory_sample(&self.pixels)
+        let texture = slot.as_ref().context("software preview texture")?;
+        unsafe {
+            ctx.UpdateSubresource(texture.as_ref(), 0, None, self.pixels.as_ptr().cast(), preset.width(), 0);
+        }
+        Ok(Some(texture.clone()))
+    }
+}
+
+// Preview and encoding share conversion, but only an encoder builds MF samples.
+pub struct FrameConverter {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    preset: StreamPreset,
+    gpu: Option<GpuBgraToNv12>,
+    cpu: Option<CpuBgraToNv12>,
+}
+
+impl FrameConverter {
+    pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, preset: StreamPreset) -> Self {
+        Self {
+            device: device.clone(), context: context.clone(), preset, gpu: None, cpu: None,
+        }
+    }
+
+    fn gpu_convert(
+        &mut self, bgra: &ID3D11Texture2D, source: (u32, u32), retained: bool,
+    ) -> Result<Option<Arc<ID3D11Texture2D>>> {
+        if self.gpu.as_ref().is_none_or(|s| s.source != source) {
+            self.gpu = Some(GpuBgraToNv12::new(&self.device, &self.context, source, self.preset)?);
+        }
+        self.gpu.as_mut().context("video processor")?.convert(&self.device, self.preset, bgra, retained)
+    }
+
+    fn convert(
+        &mut self, bgra: &ID3D11Texture2D, source: (u32, u32), retained: bool, preview_needed: bool,
+    ) -> Result<Option<Arc<ID3D11Texture2D>>> {
+        if self.cpu.is_none() {
+            match self.gpu_convert(bgra, source, retained) {
+                Ok(texture) => return Ok(texture),
+                Err(error) if crate::renderer::is_device_lost(&error) => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "switching to software BGRA conversion");
+                    self.gpu = None;
+                }
+            }
+        }
+        if self.cpu.as_ref().is_none_or(|s| s.source != source) {
+            self.cpu = Some(CpuBgraToNv12::new(&self.device, source, self.preset)?);
+        }
+        self.cpu.as_mut().context("software scaler")?.convert(
+            &self.device, &self.context, bgra, self.preset, preview_needed,
+        )
+    }
+
+    pub fn preview(
+        &mut self, bgra: &ID3D11Texture2D, source: (u32, u32),
+    ) -> Result<Option<Arc<ID3D11Texture2D>>> {
+        // A driver that cannot create NV12 shader resources cannot display
+        // this preview. Avoid repeating the CPU readback until the size changes.
+        if self.cpu.as_ref().is_some_and(|cpu| cpu.source == source && cpu.preview_unavailable) {
+            return Ok(None);
+        }
+        self.convert(bgra, source, false, true)
     }
 }
 
 pub struct VideoEncoder {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
+    converter: FrameConverter,
     transform: Transform,
-    scaler: Option<GpuBgraToNv12>,
-    cpu_scaler: Option<CpuBgraToNv12>,
     staging: Option<ID3D11Texture2D>,
     parameters: ParameterSets,
     ready: VecDeque<VideoFramePacket>,
@@ -669,36 +782,36 @@ pub struct VideoEncoder {
     oversize_streak: u8,
     in_flight: usize,
     seq: u32,
-    last_preview: Option<ID3D11Texture2D>,
+    last_preview: Option<Arc<ID3D11Texture2D>>,
     last_bitrate_kbps: u32,
 }
 
 impl VideoEncoder {
-    pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, preset: StreamPreset,
-               cpu: bool) -> Result<Self> {
-        let transform = Transform::open(device, preset, Direction::Encode, cpu)?;
+    pub fn new(
+        device: &ID3D11Device, context: &ID3D11DeviceContext, preset: StreamPreset,
+        cpu: bool, bitrate_kbps: u32,
+    ) -> Result<Self> {
+        let transform = Transform::open(device, preset, Direction::Encode(bitrate_kbps), cpu)?;
         let parameters = ParameterSets::from_output(&transform.mft);
         Ok(Self {
-            device: device.clone(), context: context.clone(), transform, parameters,
-            scaler: None, cpu_scaler: None, staging: None, ready: VecDeque::new(), force: true, in_flight: 0, seq: 0,
-            discard_inter_frames: false, oversize_streak: 0, last_preview: None,
-            last_bitrate_kbps: preset.bitrate_kbps(),
+            converter: FrameConverter::new(device, context, preset), transform, parameters,
+            staging: None, ready: VecDeque::new(), force: true, in_flight: 0, seq: 0,
+            discard_inter_frames: true, oversize_streak: 0, last_preview: None,
+            last_bitrate_kbps: bitrate_kbps,
         })
     }
 
-    pub fn set_target_bitrate_kbps(&mut self, bitrate_kbps: u32) {
+    pub fn set_target_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
         if self.last_bitrate_kbps == bitrate_kbps {
-            return;
+            return true;
         }
-        // Cache the request even on drivers that reject live rate control so
-        // the hot path never retries an unsupported COM call on every frame.
-        self.last_bitrate_kbps = bitrate_kbps;
-        let result = self.transform.mft.cast::<ICodecAPI>().and_then(|api| unsafe {
-            api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate_kbps * 1000))
+        let accepted = self.transform.mft.cast::<ICodecAPI>().is_ok_and(|api| {
+            property(&api, &CODECAPI_AVEncCommonMeanBitRate, bitrate_kbps * 1000)
         });
-        if let Err(error) = result {
-            tracing::warn!(%error, bitrate_kbps, "encoder rejected live bitrate update");
+        if accepted {
+            self.last_bitrate_kbps = bitrate_kbps;
         }
+        accepted
     }
 
     pub fn request_keyframe(&mut self) {
@@ -713,7 +826,7 @@ impl VideoEncoder {
         self.oversize_streak >= 3
     }
 
-    pub fn take_preview(&mut self) -> Option<ID3D11Texture2D> {
+    pub fn take_preview(&mut self) -> Option<Arc<ID3D11Texture2D>> {
         self.last_preview.take()
     }
 
@@ -725,13 +838,13 @@ impl VideoEncoder {
                 MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?
             } else {
                 if self.staging.is_none() {
-                    self.staging = Some(nv12(&self.device, preset, 0)?);
+                    self.staging = Some(nv12(&self.converter.device, preset, 0)?);
                 }
                 let staging = self.staging.as_ref().context("NV12 staging")?;
-                self.context.CopyResource(staging, texture);
+                self.converter.context.CopyResource(staging, texture);
                 let buffer = MFCreateMemoryBuffer(size)?;
                 let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+                self.converter.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
                 let mut dst = ptr::null_mut();
                 let locked = buffer.Lock(&mut dst, None, None);
                 if locked.is_ok() {
@@ -741,7 +854,7 @@ impl VideoEncoder {
                         ptr::copy_nonoverlapping(src, dst.add(row * width), width);
                     }
                 }
-                self.context.Unmap(staging, 0);
+                self.converter.context.Unmap(staging, 0);
                 locked?;
                 buffer.Unlock()?;
                 buffer
@@ -751,63 +864,46 @@ impl VideoEncoder {
         }
     }
 
-    fn gpu_convert(&mut self, bgra: &ID3D11Texture2D, source: (u32, u32)) -> Result<ID3D11Texture2D> {
-        let preset = self.transform.preset;
-        if self.scaler.as_ref().is_none_or(|s| s.source != source) {
-            self.scaler = Some(GpuBgraToNv12::new(&self.device, &self.context, source, preset)?);
-        }
-        // A hardware MFT may retain this surface after ProcessInput returns.
-        let bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        let texture = nv12(&self.device, preset, bind.0 as u32)?;
-        self.scaler.as_ref().context("video processor")?.convert(bgra, &texture)?;
-        Ok(texture)
-    }
-
-    fn prepare_input(&mut self, bgra: &ID3D11Texture2D, source: (u32, u32)) -> Result<Option<IMFSample>> {
-        let preset = self.transform.preset;
-        if self.cpu_scaler.is_none() {
-            match self.gpu_convert(bgra, source) {
-                Ok(texture) => {
-                    let sample = self.input(&texture)?;
-                    self.last_preview = Some(texture);
-                    return Ok(Some(sample));
-                }
-                Err(error) if crate::renderer::is_device_lost(&error) => return Err(error),
-                Err(error) => {
-                    tracing::warn!(%error, "switching to software BGRA conversion");
-                    if self.transform.manager.is_some() {
-                        self.transform = Transform::open(&self.device, preset, Direction::Encode, true)?;
-                        let target = self.last_bitrate_kbps;
-                        self.last_bitrate_kbps = preset.bitrate_kbps();
-                        self.set_target_bitrate_kbps(target);
-                        self.parameters = ParameterSets::from_output(&self.transform.mft);
-                        self.ready.clear();
-                        self.in_flight = 0;
-                        self.request_keyframe();
-                    }
-                    self.scaler = None;
-                    self.staging = None;
-                }
+    fn prepare_input(
+        &mut self, bgra: &ID3D11Texture2D, source: (u32, u32), preview_needed: bool,
+    ) -> Result<Option<IMFSample>> {
+        let dxgi = self.transform.manager.is_some();
+        let texture = self.converter.convert(bgra, source, dxgi, preview_needed)?;
+        let sample = if let Some(cpu) = &self.converter.cpu {
+            if dxgi {
+                self.transform = Transform::open(
+                    &self.converter.device, self.transform.preset, Direction::Encode(self.last_bitrate_kbps), true,
+                )?;
+                self.parameters = ParameterSets::from_output(&self.transform.mft);
+                self.ready.clear();
+                self.in_flight = 0;
+                self.force = true;
+                self.discard_inter_frames = true;
+                self.staging = None;
             }
-        }
-        if self.cpu_scaler.as_ref().is_none_or(|s| s.source != source) {
-            self.cpu_scaler = Some(CpuBgraToNv12::new(&self.device, source, preset)?);
-        }
-        if !self.transform.can_input() {
+            if !self.transform.can_input() {
+                return Ok(None);
+            }
+            memory_sample(&cpu.pixels)?
+        } else if let Some(surface) = &texture {
+            self.input(surface)?
+        } else {
             return Ok(None);
+        };
+        if let Some(tex) = texture.filter(|_| preview_needed) {
+            self.last_preview = Some(tex);
         }
-        let cpu = self.cpu_scaler.as_mut().context("software scaler")?;
-        let sample = cpu.convert(&self.context, bgra, preset)?;
-        self.last_preview.clone_from(&cpu.preview);
         Ok(Some(sample))
     }
 
-    pub fn encode(&mut self, bgra_tex: &ID3D11Texture2D, src_w: u32, src_h: u32,
-                  timestamp_us: u64) -> Result<(bool, Option<VideoFramePacket>)> {
+    pub fn encode(
+        &mut self, bgra_tex: &ID3D11Texture2D, src_w: u32, src_h: u32,
+        timestamp_us: u64, preview_needed: bool,
+    ) -> Result<(bool, Option<VideoFramePacket>)> {
         self.transform.poll_events()?;
         let mut accepted = false;
         if self.transform.can_input() {
-            let Some(sample) = self.prepare_input(bgra_tex, (src_w, src_h))? else {
+            let Some(sample) = self.prepare_input(bgra_tex, (src_w, src_h), preview_needed)? else {
                 return Ok((false, self.poll()?));
             };
             if self.force {
@@ -868,14 +964,14 @@ impl VideoEncoder {
 }
 
 pub struct DecodedFrame {
-    pub texture: ID3D11Texture2D,
+    pub texture: Arc<ID3D11Texture2D>,
     pub width: u32,
     pub height: u32,
 }
 
 pub struct VideoDecoder {
     context: ID3D11DeviceContext,
-    texture: ID3D11Texture2D,
+    texture: Arc<ID3D11Texture2D>,
     transform: Transform,
     pending: VecDeque<VideoFramePacket>,
     next_seq: Option<u32>,
@@ -890,7 +986,7 @@ impl VideoDecoder {
         Ok(Self {
             transform: Transform::open(device, preset, Direction::Decode, cpu)?,
             context: context.clone(),
-            texture: nv12(device, preset, D3D11_BIND_SHADER_RESOURCE.0 as u32)?,
+            texture: Arc::new(nv12(device, preset, D3D11_BIND_SHADER_RESOURCE.0 as u32)?),
             pending: VecDeque::new(), next_seq: None,
         })
     }
@@ -956,7 +1052,7 @@ impl VideoDecoder {
                     left: 0, top: 0, front: 0, right: width, bottom: height, back: 1,
                 };
                 self.context.CopySubresourceRegion(
-                    &self.texture, 0, 0, 0, 0, &src, dxgi.GetSubresourceIndex()?, Some(&region),
+                    self.texture.as_ref(), 0, 0, 0, 0, &src, dxgi.GetSubresourceIndex()?, Some(&region),
                 );
                 return Ok(());
             }
@@ -973,10 +1069,10 @@ impl VideoDecoder {
                 let uv = rows as usize * pitch;
                 ensure!(data.len() >= uv + y / 2, "truncated NV12 sample");
                 if y == uv {
-                    self.context.UpdateSubresource(&self.texture, 0, None, data.as_ptr().cast(), stride, 0);
+                    self.context.UpdateSubresource(self.texture.as_ref(), 0, None, data.as_ptr().cast(), stride, 0);
                 } else {
                     let packed = [&data[..y], &data[uv..uv + y / 2]].concat();
-                    self.context.UpdateSubresource(&self.texture, 0, None, packed.as_ptr().cast(), stride, 0);
+                    self.context.UpdateSubresource(self.texture.as_ref(), 0, None, packed.as_ptr().cast(), stride, 0);
                 }
                 Ok(())
             })

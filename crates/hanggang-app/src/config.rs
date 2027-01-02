@@ -180,7 +180,13 @@ impl Config {
         self.saved_squads.len() != before
     }
 
-    pub fn upsert_squad(&mut self, mut squad: SavedSquad) {
+    pub fn update_guest_ticket(&mut self, id: &str, ticket: &str) {
+        if let Some(squad) = self.saved_squads.iter_mut().find(|s| !s.is_host && s.id == id) {
+            ticket.clone_into(&mut squad.ticket);
+        }
+    }
+
+    pub fn upsert_squad(&mut self, mut squad: SavedSquad) -> String {
         squad.last_used_unix = now_unix();
         let identity = |ticket: &str| RoomTicket::decode(ticket).ok()
             .map(|t| (t.host.id, t.room_secret));
@@ -199,6 +205,7 @@ impl Config {
         });
         self.saved_squads.insert(0, squad);
         self.saved_squads.truncate(8);
+        self.saved_squads[0].id.clone()
     }
 }
 
@@ -226,10 +233,31 @@ mod tests {
         cfg.upsert_squad(save("other host", 8, 1));
         cfg.upsert_squad(save("other room", 7, 2));
         let updated = save("renamed", 7, 1);
-        cfg.upsert_squad(updated.clone());
+        let active_id = cfg.upsert_squad(updated.clone());
+        assert_eq!(active_id, "first");
         assert_eq!(cfg.saved_squads.len(), 3);
         assert_eq!(cfg.saved_squads[0].id, "first");
         assert_eq!(cfg.saved_squads[0].ticket, updated.ticket);
+    }
+
+    #[test]
+    fn migration_only_refreshes_the_active_guest_invitation() {
+        let mut cfg = Config::default();
+        for id in ["guest", "another", "host"] {
+            cfg.upsert_squad(SavedSquad {
+                id: id.into(), name: id.into(), ticket: format!("old-{id}"),
+                is_host: id == "host", room_secret: (id == "host").then_some([7; 16]),
+                last_used_unix: 0,
+            });
+        }
+        cfg.update_guest_ticket("guest", "new-ticket");
+        cfg.update_guest_ticket("host", "changed-host");
+        cfg.update_guest_ticket("missing", "ignored");
+        assert_eq!(cfg.saved_squads.len(), 3);
+        assert_eq!(cfg.saved_squads[0].ticket, "old-host");
+        assert_eq!(cfg.saved_squads[0].room_secret, Some([7; 16]));
+        assert_eq!(cfg.saved_squads[1].ticket, "old-another");
+        assert_eq!(cfg.saved_squads[2].ticket, "new-ticket");
     }
 
     #[test]

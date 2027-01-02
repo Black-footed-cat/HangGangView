@@ -599,17 +599,17 @@ impl Room {
                 let rtt_ms = now.saturating_sub(sent_ms).min(u64::from(u32::MAX)) as u32;
                 let _ = self.events.try_send(NetEvent::PeerRtt { peer_id: id, rtt_ms });
             }
-            ControlMessage::TacticalPing { target_peer, nx, ny } => {
-                if nx.is_finite() && ny.is_finite() {
-                    let from_name = peer.entry.name.clone();
-                    let _ = self.events.try_send(NetEvent::TacticalPing {
-                        from_peer: id,
-                        from_name,
-                        target_peer,
-                        nx: nx.clamp(0.0, 1.0),
-                        ny: ny.clamp(0.0, 1.0),
-                    });
-                }
+            ControlMessage::TacticalPing { target_peer, nx, ny }
+                if nx.is_finite() && ny.is_finite() =>
+            {
+                let from_name = peer.entry.name.clone();
+                let _ = self.events.try_send(NetEvent::TacticalPing {
+                    from_peer: id,
+                    from_name,
+                    target_peer,
+                    nx: nx.clamp(0.0, 1.0),
+                    ny: ny.clamp(0.0, 1.0),
+                });
             }
             _ => {}
         }
@@ -655,14 +655,14 @@ impl Room {
                     peer.send(ControlMessage::RequestKeyframe);
                 }
             }
-            NetCommand::SendTacticalPing { target_peer, nx, ny } => {
-                if nx.is_finite() && ny.is_finite() {
-                    self.broadcast(&ControlMessage::TacticalPing {
-                        target_peer,
-                        nx: nx.clamp(0.0, 1.0),
-                        ny: ny.clamp(0.0, 1.0),
-                    });
-                }
+            NetCommand::SendTacticalPing { target_peer, nx, ny }
+                if nx.is_finite() && ny.is_finite() =>
+            {
+                self.broadcast(&ControlMessage::TacticalPing {
+                    target_peer,
+                    nx: nx.clamp(0.0, 1.0),
+                    ny: ny.clamp(0.0, 1.0),
+                });
             }
             _ => {}
         }

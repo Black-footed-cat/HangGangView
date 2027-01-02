@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::config::VideoFit;
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use hanggang_core::domain::TileRect;
 use windows::{
     core::{s, Interface, PCSTR},
@@ -155,8 +155,22 @@ fn view(
     srv.context("shader resource view")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct TileView {
+    pub zoom: f32,
+    pub cx: f32,
+    pub cy: f32,
+}
+
+impl Default for TileView {
+    fn default() -> Self {
+        Self { zoom: 1.0, cx: 0.5, cy: 0.5 }
+    }
+}
+
 // Map tile UVs back to a centered source scaled uniformly on both axes.
-fn fit_uv_transform(tw: f32, th: f32, sw: u32, sh: u32, fit: VideoFit) -> [f32; 4] {
+fn fit_uv_transform(tw: f32, th: f32, sw: u32, sh: u32, fit: VideoFit, view: TileView) -> [f32; 4] {
     let x = tw / sw as f32;
     let y = th / sh as f32;
     let scale = match fit {
@@ -164,7 +178,42 @@ fn fit_uv_transform(tw: f32, th: f32, sw: u32, sh: u32, fit: VideoFit) -> [f32; 
         VideoFit::Cover => x.max(y),
     };
     let (u, v) = (x / scale, y / scale);
-    [u, v, (1.0 - u) * 0.5, (1.0 - v) * 0.5]
+    let zoom = view.zoom.clamp(1.0, 4.0);
+    if zoom <= 1.001 {
+        return [u, v, (1.0 - u) * 0.5, (1.0 - v) * 0.5];
+    }
+    let (u, v) = (u / zoom, v / zoom);
+    // An axis with remaining letterboxing stays centered at the requested zoom.
+    let origin = |center: f32, span: f32| {
+        if span >= 1.0 {
+            (1.0 - span) * 0.5
+        } else {
+            (center - span * 0.5).clamp(0.0, 1.0 - span)
+        }
+    };
+    [u, v, origin(view.cx, u), origin(view.cy, v)]
+}
+
+// Top-down, tightly packed BGRA. NV12's interleaved UV plane follows the
+// padded luma rows and supplies one chroma pair per 2x2 block.
+fn nv12_to_bgra(src: &[u8], pitch: usize, width: usize, height: usize) -> Vec<u8> {
+    let (luma, chroma) = src.split_at(pitch * height);
+    let mut out = vec![0; width * height * 4];
+    for (row, dst) in out.chunks_exact_mut(width * 4).enumerate() {
+        let y = &luma[row * pitch..];
+        let uv = &chroma[row / 2 * pitch..];
+        for (x, pixel) in dst.chunks_exact_mut(4).enumerate() {
+            // Limited-range BT.709 as in tilePS, with 14 fractional bits.
+            let l = 19077 * (i32::from(y[x]) - 16);
+            let u = i32::from(uv[x & !1]) - 128;
+            let v = i32::from(uv[x | 1]) - 128;
+            let channel = |c: i32| ((l + c + 8192) >> 14).clamp(0, 255) as u8;
+            pixel.copy_from_slice(&[
+                channel(34610 * u), channel(-3494 * u - 8731 * v), channel(29372 * v), 255,
+            ]);
+        }
+    }
+    out
 }
 
 struct Planes {
@@ -365,6 +414,31 @@ impl D3dRenderer {
         &self.context
     }
 
+    pub fn copy_nv12_to_bgra(&self, texture: &ID3D11Texture2D) -> Result<(u32, u32, Vec<u8>)> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        ensure!(desc.Format == DXGI_FORMAT_NV12 && desc.ArraySize == 1 && desc.MipLevels == 1,
+            "expected a single NV12 surface");
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        desc.BindFlags = 0;
+        desc.MiscFlags = 0;
+        let mut staging = None;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+            let staging = staging.context("snapshot staging texture")?;
+            self.context.CopyResource(&staging, texture);
+            self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let pitch = mapped.RowPitch as usize;
+            let height = desc.Height as usize;
+            let data = slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * (height + height / 2));
+            let bgra = nv12_to_bgra(data, pitch, desc.Width as usize, height);
+            self.context.Unmap(&staging, 0);
+            Ok((desc.Width, desc.Height, bgra))
+        }
+    }
+
     pub fn release_tiles(&mut self) {
         self.planes.clear();
     }
@@ -395,7 +469,7 @@ impl D3dRenderer {
 
     pub fn render_video_tiles(
         &mut self,
-        tiles: &[(TileRect, &Arc<ID3D11Texture2D>)],
+        tiles: &[(TileRect, &Arc<ID3D11Texture2D>, TileView)],
         scale_factor: f32,
         fit: VideoFit,
     ) -> Result<Vec<usize>> {
@@ -427,7 +501,7 @@ impl D3dRenderer {
             self.tile.bind(ctx);
             ctx.IASetInputLayout(None);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            for (index, &(r, tex)) in tiles.iter().enumerate() {
+            for (index, &(r, tex, tile_view)) in tiles.iter().enumerate() {
                 let key = tex.as_ref().as_raw() as usize;
                 let planes = match self.planes.entry(key) {
                     Entry::Occupied(entry) => entry.into_mut(),
@@ -447,7 +521,7 @@ impl D3dRenderer {
                 let vp = tile_viewport(r);
                 let geometry = [
                     [vp.Width, vp.Height, 13.0 * scale_factor, 0.0],
-                    fit_uv_transform(vp.Width, vp.Height, views.width, views.height, fit),
+                    fit_uv_transform(vp.Width, vp.Height, views.width, views.height, fit, tile_view),
                 ];
                 if geometry != self.last_geometry {
                     self.tile_geometry.upload(
@@ -504,13 +578,85 @@ mod tests {
             (VideoFit::Contain, 600.0, 337.5),
             (VideoFit::Cover, 600.0 * 16.0 / 9.0, 600.0),
         ] {
-            let [u, v, x, y] = fit_uv_transform(600.0, 600.0, 1920, 1080, fit);
+            let [u, v, x, y] = fit_uv_transform(600.0, 600.0, 1920, 1080, fit, TileView::default());
             assert!((600.0 / u - w).abs() < 0.001);
             assert!((600.0 / v - h).abs() < 0.001);
             assert!((-x * w - (600.0 - w) / 2.0).abs() < 0.001);
             assert!((-y * h - (600.0 - h) / 2.0).abs() < 0.001);
-            assert_eq!(fit_uv_transform(600.0, 600.0, 1080, 1920, fit), [v, u, y, x]);
+            assert_eq!(fit_uv_transform(600.0, 600.0, 1080, 1920, fit, TileView::default()), [v, u, y, x]);
         }
+    }
+
+    #[test]
+    fn zoom_preserves_baseline_and_scales_about_video_center() {
+        let view = TileView { zoom: 1.0, cx: 0.3, cy: 0.7 };
+        for (fit, base) in [
+            (VideoFit::Contain, [1.0, 2.0, 0.0, -0.5]),
+            (VideoFit::Cover, [0.5, 1.0, 0.25, 0.0]),
+        ] {
+            assert_eq!(fit_uv_transform(500.0, 500.0, 1000, 500, fit, view), base);
+        }
+        let transform = |zoom| fit_uv_transform(1000.0, 500.0, 1000, 500,
+            VideoFit::Contain, TileView { zoom, ..view });
+        assert_eq!(transform(2.0)[..2], [0.5, 0.5]);
+        let [u, v, x, y] = transform(2.5);
+        assert_eq!([u, v], [0.4, 0.4]);
+        assert!((x + u * 0.5 - view.cx).abs() < 1e-6);
+        assert!((y + v * 0.5 - view.cy).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zoom_keeps_requested_scale_on_letterboxed_axes() {
+        for (tw, th) in [(100.0, 540.0), (1920.0, 100.0)] {
+            let transform = |zoom| fit_uv_transform(tw, th, 1920, 1080, VideoFit::Contain,
+                TileView { zoom, cx: 0.0, cy: 1.0 });
+            let [base_u, base_v, _, _] = transform(1.0);
+            for zoom in [1.25, 2.0, 4.0] {
+                let [u, v, x, y] = transform(zoom);
+                assert_eq!([u, v], [base_u / zoom, base_v / zoom]);
+                if u >= 1.0 {
+                    assert_eq!(x, (1.0 - u) * 0.5);
+                    assert_eq!(y, 1.0 - v);
+                } else {
+                    assert_eq!(x, 0.0);
+                    assert_eq!(y, (1.0 - v) * 0.5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_clamps_only_axes_that_can_pan() {
+        for center in [0.0, 1.0] {
+            for fit in [VideoFit::Contain, VideoFit::Cover] {
+                for width in [100.0, 384.0, 960.0, 1500.0, 3000.0] {
+                    let view = TileView { zoom: 2.5, cx: center, cy: center };
+                    let [u, v, x, y] = fit_uv_transform(width, 540.0, 1920, 1080, fit, view);
+                    for (span, offset) in [(u, x), (v, y)] {
+                        if span >= 1.0 {
+                            assert_eq!(offset, (1.0 - span) * 0.5);
+                        } else {
+                            assert_eq!(offset, (1.0 - span) * center);
+                            assert!(offset >= 0.0 && offset + span <= 1.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_decodes_padded_nv12_to_top_down_bgra() {
+        let src = [
+            16, 235, 63, 63, 0, 0,
+            235, 16, 63, 63, 0, 0,
+            128, 128, 102, 240, 0, 0,
+        ];
+        let pixels = nv12_to_bgra(&src, 6, 4, 2);
+        assert_eq!(pixels.len(), 32);
+        assert_eq!(pixels[..8], [0, 0, 0, 255, 255, 255, 255, 255]);
+        assert_eq!(pixels[8..12], [0, 1, 255, 255]);
+        assert_eq!(pixels[16..24], [255, 255, 255, 255, 0, 0, 0, 255]);
     }
 
     #[test]

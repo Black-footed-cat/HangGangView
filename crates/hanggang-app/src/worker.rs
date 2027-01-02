@@ -2,7 +2,7 @@
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
     time::Instant,
@@ -11,7 +11,29 @@ use std::{
 use anyhow::Result;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
-use crate::video_codec::MediaFoundation;
+use crate::video_codec::{DecodedFrame, MediaFoundation};
+
+// Each decoder instance owns a fresh output, even when Feed keeps an old
+// picture visible during recovery. No frame lock is needed to query the backend.
+#[derive(Default)]
+pub struct DecoderOutput {
+    hardware: OnceLock<bool>,
+    pub frame: Mutex<Option<DecodedFrame>>,
+}
+
+impl DecoderOutput {
+    pub fn opened(&self, hardware: bool) {
+        let _ = self.hardware.set(hardware);
+    }
+
+    pub fn backend(&self) -> &'static str {
+        match self.hardware.get() {
+            Some(true) => "hw",
+            Some(false) => "cpu",
+            None => "",
+        }
+    }
+}
 
 pub struct Worker {
     stop: Arc<AtomicBool>,
@@ -65,5 +87,24 @@ impl Drop for Worker {
                 tracing::debug!(elapsed = ?start.elapsed(), "media worker stopped");
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoder_backend_is_scoped_to_the_opened_worker() {
+        let first = DecoderOutput::default();
+        assert_eq!(first.backend(), "");
+        first.opened(true);
+        assert_eq!(first.backend(), "hw");
+
+        let fallback = DecoderOutput::default();
+        assert_eq!(fallback.backend(), "");
+        fallback.opened(false);
+        assert_eq!(fallback.backend(), "cpu");
+        assert_eq!(first.backend(), "hw");
     }
 }

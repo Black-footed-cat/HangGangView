@@ -44,7 +44,9 @@ use windows::Win32::{
             DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
             DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
         },
-        Gdi::{ClientToScreen, MonitorFromPoint, MONITOR_DEFAULTTONEAREST},
+        Gdi::{
+            ClientToScreen, MonitorFromPoint, BITMAPINFOHEADER, BI_RGB, MONITOR_DEFAULTTONEAREST,
+        },
     },
     System::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
@@ -53,8 +55,10 @@ use windows::Win32::{
         Threading::{CreateMutexW, GetCurrentThreadId},
     },
     UI::{
+        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_F10, VK_F9,
+            GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_CONTROL,
+            VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
         },
         WindowsAndMessaging::{
             FindWindowW, GetClientRect, GetCursorPos, GetMessageW, IsIconic, MessageBoxW, PeekMessageW,
@@ -80,7 +84,7 @@ use wry::{
 
 use audio_io::{GameAudioCapturer, SquadAudioMixer};
 use config::{now_unix, Config, SavedSquad, VideoFit};
-use renderer::D3dRenderer;
+use renderer::{D3dRenderer, TileView};
 use video_codec::{
     fallback_preset, scaled_bitrate_kbps, DecodedFrame, FrameConverter, MediaFoundation, VideoDecoder,
     VideoEncoder,
@@ -90,13 +94,15 @@ use windows_capture::{
     monitor_info, valid_target,
     AcquireOutcome, CaptureTarget, WgcCapturer,
 };
-use worker::Worker;
+use worker::{DecoderOutput, Worker};
 
 const HIDE_PAUSE_GRACE: Duration = Duration::from_secs(2);
 const KEYFRAME_RETRY: Duration = Duration::from_millis(750);
 const STALE_THRESHOLD: Duration = Duration::from_millis(2500);
-const HOTKEY_F9: i32 = 1;
-const HOTKEY_F10: i32 = 2;
+const PIP_SIZE: LogicalSize<u32> = LogicalSize { width: 440, height: 248 };
+const DEFAULT_DPI: u32 = 96;
+const HOTKEY_SHARE: i32 = 1;
+const HOTKEY_PIP: i32 = 2;
 const HOTKEY_INTERVAL: Duration = Duration::from_millis(50);
 const LOBBY_INTERVAL: Duration = Duration::from_millis(250);
 const DECODE_POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -136,12 +142,42 @@ impl Drop for Clipboard {
 }
 
 fn copy_to_clipboard(hwnd: isize, text: &str) -> bool {
+    let utf16: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let bytes = utf16.len() * size_of::<u16>();
+    write_clipboard(hwnd, 13, bytes, |dst| unsafe {
+        ptr::copy_nonoverlapping(utf16.as_ptr(), dst.cast::<u16>(), utf16.len());
+    })
+}
+
+fn copy_image_to_clipboard(hwnd: isize, width: u32, height: u32, bgra: &[u8]) -> bool {
+    const CF_DIB: u32 = 8;
+    let header_size = size_of::<BITMAPINFOHEADER>();
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32
+        || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(bgra.len() as u32)
+        || bgra.len() > u32::MAX as usize - header_size
+    {
+        return false;
+    }
+    let header = BITMAPINFOHEADER {
+        biSize: header_size as u32,
+        biWidth: width as i32,
+        biHeight: -(height as i32),
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        biSizeImage: bgra.len() as u32,
+        ..Default::default()
+    };
+    write_clipboard(hwnd, CF_DIB, header_size + bgra.len(), |dst| unsafe {
+        dst.cast::<BITMAPINFOHEADER>().write(header);
+        ptr::copy_nonoverlapping(bgra.as_ptr(), dst.add(header_size), bgra.len());
+    })
+}
+
+fn write_clipboard(hwnd: isize, format: u32, bytes: usize, fill: impl FnOnce(*mut u8)) -> bool {
     let Some(_clipboard) = Clipboard::open(hwnd) else {
         return false;
     };
-    let mut utf16: Vec<u16> = text.encode_utf16().collect();
-    utf16.push(0);
-    let bytes = utf16.len() * size_of::<u16>();
     unsafe {
         let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
             return false;
@@ -151,10 +187,10 @@ fn copy_to_clipboard(hwnd: isize, text: &str) -> bool {
             let _ = GlobalFree(hmem);
             return false;
         }
-        ptr::copy_nonoverlapping(utf16.as_ptr(), ptr.cast::<u16>(), utf16.len());
+        fill(ptr.cast());
         let _ = GlobalUnlock(hmem);
         // Only successful SetClipboardData transfers ownership of the allocation.
-        let ok = EmptyClipboard().is_ok() && SetClipboardData(13, HANDLE(hmem.0)).is_ok();
+        let ok = EmptyClipboard().is_ok() && SetClipboardData(format, HANDLE(hmem.0)).is_ok();
         if !ok {
             let _ = GlobalFree(hmem);
         }
@@ -575,7 +611,7 @@ impl From<&RemotePeer> for PeerPrefs {
 struct DecodeWorker {
     input: std::sync::mpsc::SyncSender<VideoFramePacket>,
     overflowed: bool,
-    output: Arc<Mutex<Option<DecodedFrame>>>,
+    output: Arc<DecoderOutput>,
     worker: Worker,
 }
 
@@ -589,10 +625,11 @@ impl DecodeWorker {
         let device = renderer.device().clone();
         let context = renderer.context().clone();
         let (input, rx) = sync_channel::<VideoFramePacket>(VideoDecoder::INPUT_CAPACITY);
-        let output = Arc::new(Mutex::new(None));
+        let output = Arc::new(DecoderOutput::default());
         let latest = output.clone();
         let worker = Worker::video("h264-decode", move |stop| {
             let mut decoder = VideoDecoder::new(&device, &context, preset, cpu)?;
+            latest.opened(decoder.is_hardware());
             let mut last_input = Instant::now();
             while !stop.load(Ordering::Acquire) {
                 let wait = if last_input.elapsed() < VIDEO_ACTIVITY {
@@ -613,7 +650,7 @@ impl DecodeWorker {
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
                 if let Some(frame) = frame {
-                    if let Ok(mut slot) = latest.lock() {
+                    if let Ok(mut slot) = latest.frame.lock() {
                         *slot = Some(frame);
                         drop(slot);
                         if !decoded_wake_queued.swap(true, Ordering::AcqRel) {
@@ -628,6 +665,55 @@ impl DecodeWorker {
     }
 }
 
+// Bitrate covers the last second. A longer frame window keeps isolated
+// drops visible across several of the 500 ms telemetry pushes.
+#[derive(Default)]
+struct ReceiveStats {
+    rx_bytes: u64,
+    bytes: VecDeque<(Instant, u64)>,
+    received_frames: VecDeque<Instant>,
+    dropped_frames: VecDeque<Instant>,
+}
+
+impl ReceiveStats {
+    fn record(&mut self, now: Instant, bytes: usize, delivered: bool) {
+        if bytes > 0 {
+            self.rx_bytes += bytes as u64;
+            self.bytes.push_back((now, bytes as u64));
+        }
+        if delivered {
+            self.received_frames.push_back(now);
+        } else {
+            self.dropped_frames.push_back(now);
+        }
+        self.expire(now);
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some(&(time, size)) = self.bytes.front() {
+            if now.duration_since(time) < Duration::from_secs(1) {
+                break;
+            }
+            self.rx_bytes -= size;
+            self.bytes.pop_front();
+        }
+        for frames in [&mut self.received_frames, &mut self.dropped_frames] {
+            while frames.front().is_some_and(|&t| now.duration_since(t) >= Duration::from_secs(10)) {
+                frames.pop_front();
+            }
+        }
+    }
+
+    fn mbps(&self) -> f64 {
+        self.rx_bytes as f64 * 8.0 / 1_000_000.0
+    }
+
+    fn drop_pct(&self) -> f64 {
+        let total = self.received_frames.len() + self.dropped_frames.len();
+        100.0 * self.dropped_frames.len() as f64 / total.max(1) as f64
+    }
+}
+
 // Keep the subscription state for the whole connection, even while the
 // sender has stopped sharing and there is no negotiated video preset.
 struct Feed {
@@ -636,7 +722,7 @@ struct Feed {
     hide_pause_at: Option<Instant>,
     decoder: Option<DecodeWorker>,
     awaiting_keyframe: bool,
-    cpu: bool,
+    force_cpu: bool,
     frame: Option<DecodedFrame>,
     rendered: bool,
     preset: Option<StreamPreset>,
@@ -644,6 +730,7 @@ struct Feed {
     last_frame_at: Option<Instant>,
     pending_input_since: Option<Instant>,
     delivered: VecDeque<Instant>,
+    stats: ReceiveStats,
     updated: bool,
 }
 
@@ -655,7 +742,7 @@ impl Feed {
             hide_pause_at: None,
             decoder: None,
             awaiting_keyframe: true,
-            cpu: false,
+            force_cpu: false,
             frame: None,
             rendered: false,
             preset,
@@ -663,12 +750,12 @@ impl Feed {
             last_frame_at: None,
             pending_input_since: None,
             delivered: VecDeque::new(),
+            stats: ReceiveStats::default(),
             updated: false,
         }
     }
 
-    fn update_audio_subscription(&mut self, master_muted: bool, muted: bool) -> Option<bool> {
-        let paused = master_muted || muted;
+    fn update_audio_subscription(&mut self, paused: bool) -> Option<bool> {
         let previous = std::mem::replace(&mut self.audio_remote_paused, paused);
         (previous != paused).then_some(paused)
     }
@@ -761,6 +848,7 @@ impl Feed {
         self.rendered = false;
         self.last_frame_at = None;
         self.delivered.clear();
+        self.stats = ReceiveStats::default();
         self.updated = false;
     }
 
@@ -775,27 +863,28 @@ impl Feed {
     fn receive(
         &mut self, renderer: &D3dRenderer, packet: VideoFramePacket,
         decoded_wake_queued: &Arc<AtomicBool>, proxy: &EventLoopProxy<AppWake>,
-    ) -> Result<()> {
-        let Some(preset) = self.preset else { return Ok(()) };
+    ) -> Result<bool> {
+        let Some(preset) = self.preset else { return Ok(false) };
         if preset.width() != u32::from(packet.width)
             || preset.height() != u32::from(packet.height)
         {
-            return Ok(());
+            return Ok(false);
         }
         let decoder = match self.decoder {
             Some(ref mut decoder) => decoder,
-            None if !packet.is_keyframe() => return Ok(()),
+            None if !packet.is_keyframe() => return Ok(false),
             None => self.decoder.insert(DecodeWorker::start(
-                renderer, preset, self.cpu, decoded_wake_queued.clone(), proxy.clone(),
+                renderer, preset, self.force_cpu, decoded_wake_queued.clone(), proxy.clone(),
             )?),
         };
         if decoder.overflowed && !packet.is_keyframe() {
-            return Ok(());
+            return Ok(false);
         }
         match decoder.input.try_send(packet) {
             Ok(()) => {
                 decoder.overflowed = false;
                 self.note_decoder_input(Instant::now());
+                return Ok(true);
             }
             Err(std::sync::mpsc::TrySendError::Full(_)) => {
                 decoder.overflowed = true;
@@ -804,13 +893,13 @@ impl Feed {
             // Poll collects the worker's exit reason through try_finish.
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
         }
-        Ok(())
+        Ok(false)
     }
 
     fn poll(&mut self) -> Result<()> {
         if let Some(decoder) = &mut self.decoder {
             let finished = decoder.worker.try_finish();
-            let frame = decoder.output.try_lock().ok().and_then(|mut slot| slot.take());
+            let frame = decoder.output.frame.try_lock().ok().and_then(|mut slot| slot.take());
             self.accept(frame);
             if let Some(result) = finished {
                 self.begin_recovery();
@@ -822,7 +911,7 @@ impl Feed {
 
     fn recover(&mut self, error: anyhow::Error) {
         tracing::warn!(%error, "recovering remote video with software decoding");
-        self.cpu = true;
+        self.force_cpu = true;
         self.begin_recovery();
     }
 }
@@ -848,6 +937,11 @@ enum WebAction {
     Join { ticket: String },
     Leave,
     CopyInvite,
+    #[serde(rename_all = "camelCase")]
+    CopyTileSnapshot { peer_id: String },
+    #[serde(rename_all = "camelCase")]
+    SetHotkeys { share_vk: u16, pip_vk: u16 },
+    ListenHotkeys { enabled: bool },
     StartShare,
     StopShare,
     ToggleAudio,
@@ -886,6 +980,8 @@ enum WebAction {
         spotlight_ratio: Option<f32>,
         minimal_hud: Option<bool>,
         dock_auto_hide: Option<bool>,
+        #[serde(default)]
+        focus_audio: Option<bool>,
     },
     #[serde(rename_all = "camelCase")]
     TileRects {
@@ -906,6 +1002,8 @@ struct DomTileRect {
     y: f32,
     width: f32,
     height: f32,
+    #[serde(flatten)]
+    view: TileView,
 }
 
 #[derive(Serialize)]
@@ -941,6 +1039,9 @@ struct UiStatePatch {
     spotlight_ratio: f32,
     minimal_hud: bool,
     dock_auto_hide: bool,
+    focus_audio: bool,
+    share_hotkey_vk: u16,
+    pip_hotkey_vk: u16,
     selected_window_id: isize,
     selected_is_monitor: bool,
     selected_window_title: String,
@@ -989,6 +1090,9 @@ struct UiPeerTelemetry {
     fps: u32,
     res: String,
     ready: bool,
+    rx_mbps: String,
+    drop_pct: String,
+    decoder: &'static str,
 }
 
 #[derive(Serialize)]
@@ -1148,6 +1252,25 @@ fn sync_hwnd_rect(src: isize, dst: isize) -> Option<(u32, u32)> {
         }
     }
     Some((width as u32, height as u32))
+}
+
+fn pip_bounds(point: POINT, dpi: u32, work: RECT) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+    let size = PIP_SIZE.to_physical::<u32>(f64::from(dpi) / f64::from(DEFAULT_DPI));
+    let position = PhysicalPosition::new(
+        point.x.clamp(work.left, (work.right - size.width as i32).max(work.left)),
+        point.y.clamp(work.top, (work.bottom - size.height as i32).max(work.top)),
+    );
+    (position, size)
+}
+
+fn saved_pip_bounds(config: &Config) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>)> {
+    let point = POINT { x: config.pip_x?, y: config.pip_y? };
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    let work = monitor_info(monitor)?.monitorInfo.rcWork;
+    let (mut x, mut y) = (0, 0);
+    let result = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) };
+    let dpi = if result.is_ok() && x > 0 { x } else { DEFAULT_DPI };
+    Some(pip_bounds(point, dpi, work))
 }
 
 struct Desktop {
@@ -1329,7 +1452,16 @@ impl Desktop {
         let _ = self.ui_window.drag_window();
     }
 
-    fn set_pip(&mut self, enabled: bool) {
+    fn remember_pip(&self, config: &mut Config) {
+        if !self.video_window.is_minimized().unwrap_or(false) {
+            if let Ok(pos) = self.video_window.outer_position() {
+                config.pip_x = Some(pos.x);
+                config.pip_y = Some(pos.y);
+            }
+        }
+    }
+
+    fn set_pip(&mut self, enabled: bool, config: &mut Config) {
         if enabled {
             self.was_maximized = self.video_window.is_maximized();
             // Read the restored bounds so leaving PIP preserves the normal window size too.
@@ -1340,10 +1472,16 @@ impl Desktop {
             let min = Some(LogicalSize::new(320, 180));
             self.video_window.set_min_inner_size(min);
             self.ui_window.set_min_inner_size(min);
-            let _ = self.video_window.request_inner_size(LogicalSize::new(440, 248));
+            if let Some((position, size)) = saved_pip_bounds(config) {
+                self.video_window.set_outer_position(position);
+                let _ = self.video_window.request_inner_size(size);
+            } else {
+                let _ = self.video_window.request_inner_size(PIP_SIZE);
+            }
             self.video_window.set_window_level(WindowLevel::AlwaysOnTop);
             self.ui_window.set_window_level(WindowLevel::AlwaysOnTop);
         } else {
+            self.remember_pip(config);
             self.ui_window.set_window_level(WindowLevel::Normal);
             self.video_window.set_window_level(WindowLevel::Normal);
             let min = Some(LogicalSize::new(660, 440));
@@ -1401,7 +1539,7 @@ fn parse_resize_dir(dir: &str) -> Option<ResizeDirection> {
 }
 
 enum AppWake {
-    Hotkey(i32),
+    Hotkey(i32, u16),
     ThumbsReady {
         generation: u64,
         thumbs: HashMap<String, String>,
@@ -1451,48 +1589,48 @@ impl NetworkInbox {
 struct GlobalHotkeys {
     thread: Option<thread::JoinHandle<()>>,
     thread_id: u32,
-    f9_registered: bool,
-    f10_registered: bool,
+    share_registered: bool,
+    pip_registered: bool,
 }
 
 impl GlobalHotkeys {
-    fn start(proxy: EventLoopProxy<AppWake>) -> Result<Self> {
+    fn start(proxy: EventLoopProxy<AppWake>, share_vk: u16, pip_vk: u16) -> Result<Self> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let thread = thread::Builder::new().name("global-hotkeys".into()).spawn(move || unsafe {
             let mut msg = MSG::default();
             // Ensure Drop can post WM_QUIT even before the first GetMessageW.
             let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
             let register = |id, vk: u16| {
-                RegisterHotKey(HWND::default(), id, MOD_NOREPEAT, u32::from(vk))
+                vk != 0 && RegisterHotKey(HWND::default(), id, MOD_NOREPEAT, u32::from(vk))
                     .inspect_err(|error| tracing::warn!(%error, id, "using hotkey polling"))
                     .is_ok()
             };
-            let f9 = register(HOTKEY_F9, VK_F9.0);
-            let f10 = register(HOTKEY_F10, VK_F10.0);
-            if tx.send((GetCurrentThreadId(), f9, f10)).is_ok() && (f9 || f10) {
+            let share = register(HOTKEY_SHARE, share_vk);
+            let pip = register(HOTKEY_PIP, pip_vk);
+            if tx.send((GetCurrentThreadId(), share, pip)).is_ok() && (share || pip) {
                 while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
                     if msg.message == WM_HOTKEY
-                        && proxy.send_event(AppWake::Hotkey(msg.wParam.0 as i32)).is_err()
+                        && proxy.send_event(AppWake::Hotkey(msg.wParam.0 as i32, (msg.lParam.0 >> 16) as u16)).is_err()
                     {
                         break;
                     }
                 }
             }
-            for (id, registered) in [(HOTKEY_F9, f9), (HOTKEY_F10, f10)] {
+            for (id, registered) in [(HOTKEY_SHARE, share), (HOTKEY_PIP, pip)] {
                 if registered {
                     let _ = UnregisterHotKey(HWND::default(), id);
                 }
             }
         })?;
-        let (thread_id, f9_registered, f10_registered) = rx.recv()?;
-        Ok(Self { thread: Some(thread), thread_id, f9_registered, f10_registered })
+        let (thread_id, share_registered, pip_registered) = rx.recv()?;
+        Ok(Self { thread: Some(thread), thread_id, share_registered, pip_registered })
     }
 }
 
 impl Drop for GlobalHotkeys {
     fn drop(&mut self) {
         let Some(thread) = self.thread.take() else { return };
-        if (self.f9_registered || self.f10_registered) && !thread.is_finished() {
+        if (self.share_registered || self.pip_registered) && !thread.is_finished() {
             let result = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
             if let Err(error) = result {
                 // Never block the UI joining a thread that might still be in GetMessageW.
@@ -1505,13 +1643,14 @@ impl Drop for GlobalHotkeys {
 }
 
 fn key_state(vk: u16) -> i16 {
-    unsafe { GetAsyncKeyState(i32::from(vk)) }
+    if vk == 0 { 0 } else { unsafe { GetAsyncKeyState(i32::from(vk)) } }
 }
 
-fn hotkey_pressed(state: i16, hotkey_down: &mut bool) -> bool {
+fn hotkey_pressed(state: i16, modified: bool, hotkey_down: &mut bool) -> bool {
+    // Consume modified presses too, even if the modifier is released first.
     let pressed = !*hotkey_down && (state < 0 || (state & 1) != 0);
     *hotkey_down = state < 0;
-    pressed
+    pressed && !modified
 }
 
 fn eligible_remote(peer: &RemotePeer) -> bool {
@@ -1524,6 +1663,25 @@ fn focused_remote(room: &ActiveRoom) -> Option<&PeerId> {
         return None;
     }
     room.peers.iter().find(|p| &p.id == id && eligible_remote(p)).map(|p| &p.id)
+}
+
+fn primary_remote<'a>(
+    room: &'a ActiveRoom, pip_mode: bool, pip_peer: Option<&PeerId>, spotlight_main: Option<&str>,
+) -> Option<&'a PeerId> {
+    let eligible = |id: &str| {
+        room.peers.iter().find(|p| p.id.0 == id && eligible_remote(p)).map(|p| &p.id)
+    };
+    let first = || room.peers.iter().find(|p| eligible_remote(p)).map(|p| &p.id);
+    if pip_mode {
+        return pip_peer.and_then(|id| eligible(&id.0)).or_else(|| focused_remote(room)).or_else(first);
+    }
+    if matches!(&room.layout, LayoutMode::Focused(id) if id.0 == "__self__") {
+        return None;
+    }
+    focused_remote(room).or_else(|| match spotlight_main {
+        None | Some("__self__") => None,
+        Some(id) => eligible(id).or_else(first),
+    })
 }
 
 fn visible_in_room(
@@ -1539,10 +1697,7 @@ fn visible_in_room(
         return false;
     }
     if pip_mode {
-        let active = pip_peer_id.filter(|id| eligible(id))
-            .or_else(|| focused_remote(room))
-            .or_else(|| room.peers.iter().find(|p| eligible_remote(p)).map(|p| &p.id));
-        return active == Some(peer_id);
+        return primary_remote(room, true, pip_peer_id, None) == Some(peer_id);
     }
     if spotlight {
         return true;
@@ -1601,8 +1756,9 @@ struct App {
     upload_mbps: f32,
     minimized: bool,
     hotkeys: Option<GlobalHotkeys>,
-    f9_down: bool,
-    f10_down: bool,
+    listening_hotkeys: bool,
+    share_down: bool,
+    pip_down: bool,
     next_tick: Instant,
     copied_until: Option<Instant>,
     fatal: Option<anyhow::Error>,
@@ -1662,8 +1818,9 @@ impl App {
             upload_mbps: 0.0,
             minimized: false,
             hotkeys: None,
-            f9_down: false,
-            f10_down: false,
+            listening_hotkeys: false,
+            share_down: false,
+            pip_down: false,
             next_tick: now,
             copied_until: None,
             fatal: None,
@@ -1773,6 +1930,7 @@ impl App {
         if let RoomState::Active(room) = &mut self.room {
             if matches!(&room.layout, LayoutMode::Focused(id) if id.0 == "__self__") {
                 room.layout = LayoutMode::AutoGrid;
+                self.sync_audio();
             }
         }
         self.sync_preview_visibility();
@@ -1966,6 +2124,7 @@ impl App {
 
     fn clear_session(&mut self) {
         self.hotkeys = None;
+        self.listening_hotkeys = false;
         self.notice = None;
         self.start_after_select = false;
         self.pending_squad_id = None;
@@ -1996,7 +2155,7 @@ impl App {
         if self.pip_mode {
             self.pip_mode = false;
             if let Some(d) = &mut self.desktop {
-                d.set_pip(false);
+                d.set_pip(false, &mut self.config);
             }
         }
         if let Some(renderer) = self.desktop.as_mut().and_then(|d| d.renderer.as_mut()) {
@@ -2024,11 +2183,37 @@ impl App {
         )
     }
 
+    fn active_focus_audio_peer(&self) -> Option<&PeerId> {
+        if !self.config.focus_audio {
+            return None;
+        }
+        let RoomState::Active(room) = &self.room else { return None };
+        // The first displayed tile also reflects the user's per-room order.
+        let main = (self.config.view_layout == "spotlight")
+            .then(|| self.tile_rects.first().map_or("", |r| r.peer_id.as_str()));
+        primary_remote(room, self.pip_mode, self.pip_peer_id.as_ref(), main)
+    }
+
+    fn apply_gains(&self) {
+        let (Some(mixer), RoomState::Active(room)) = (&self.mixer, &self.room) else { return };
+        let focus = self.active_focus_audio_peer();
+        for peer in room.peers.iter().filter(|peer| peer.audio_live) {
+            apply_gain(mixer, peer, self.master_muted, focus);
+        }
+    }
+
+    fn sync_audio(&mut self) {
+        self.apply_gains();
+        self.sync_audio_subscriptions();
+    }
+
     fn sync_audio_subscriptions(&mut self) {
+        let focus = self.active_focus_audio_peer().cloned();
         let RoomState::Active(room) = &self.room else { return };
         for peer in &room.peers {
             let Some(feed) = self.feeds.get_mut(&peer.id) else { continue };
-            if let Some(paused) = feed.update_audio_subscription(self.master_muted, peer.audio_muted_by_me) {
+            let muted = effective_muted(peer, self.master_muted, focus.as_ref());
+            if let Some(paused) = feed.update_audio_subscription(muted) {
                 self.controls.push_back(NetCommand::SetPeerAudioPaused {
                     peer_id: peer.id.clone(), paused,
                 });
@@ -2065,6 +2250,7 @@ impl App {
     }
 
     fn peer_visibility_changed(&mut self, previous_demand: bool) {
+        self.sync_audio();
         self.sync_video_subscriptions(Instant::now());
         if self.live && previous_demand != self.preview_demand() {
             self.share_changed();
@@ -2077,9 +2263,10 @@ impl App {
         }
         self.pip_mode = enabled;
         self.pip_peer_id = None;
+        self.sync_audio();
         self.sync_video_subscriptions(Instant::now());
         if let Some(d) = &mut self.desktop {
-            d.set_pip(enabled);
+            d.set_pip(enabled, &mut self.config);
         }
         if self.live {
             self.share_changed();
@@ -2115,10 +2302,10 @@ impl App {
                     peer.audio_muted_by_me = !peer.audio_muted_by_me;
                 }
                 self.peer_prefs.insert(id.clone(), PeerPrefs::from(&*peer));
-                if let Some(mixer) = &self.mixer {
-                    apply_gain(mixer, peer, self.master_muted);
-                }
             }
+        }
+        if let (Some(mixer), Some(peer)) = (&self.mixer, self.peer(id).filter(|p| p.audio_live)) {
+            apply_gain(mixer, peer, self.master_muted, self.active_focus_audio_peer());
         }
         // The slider already owns its current value. Avoid a structural push on every drag step.
         if volume.is_none() {
@@ -2178,6 +2365,27 @@ impl App {
         self.mark_ui_dirty();
     }
 
+    fn copy_tile_snapshot(&self, peer_id: String) -> Result<String> {
+        let desktop = self.desktop.as_ref().context("no desktop")?;
+        let renderer = desktop.renderer.as_ref().context("no renderer")?;
+        let (name, texture) = if peer_id == "__self__" {
+            let frame = self.capture.as_ref().filter(|_| self.live && self.config.self_preview)
+                .and_then(CaptureWorker::preview_texture);
+            ("내", frame)
+        } else {
+            let id = PeerId(peer_id);
+            let peer = self.peer(&id).context("unknown peer")?;
+            let frame = self.feeds.get(&id).and_then(|feed| feed.frame.as_ref());
+            (peer.name.as_str(), frame.map(|f| f.texture.clone()))
+        };
+        let Some(texture) = texture else {
+            return Ok("아직 복사할 화면이 없습니다".into());
+        };
+        let (width, height, bgra) = renderer.copy_nv12_to_bgra(&texture)?;
+        ensure!(copy_image_to_clipboard(desktop.ui_hwnd, width, height, &bgra), "clipboard unavailable");
+        Ok(format!("{name} 화면을 클립보드에 복사했습니다"))
+    }
+
     fn copy_invite(&mut self, duration: Duration) {
         if let RoomState::Active(room) = &self.room {
             if self.desktop.as_ref().is_some_and(|d| copy_to_clipboard(d.ui_hwnd, &room.ticket)) {
@@ -2192,12 +2400,22 @@ impl App {
         }
     }
 
+    fn register_hotkeys(&mut self) {
+        // Drop joins the old thread before we try to claim any of its keys.
+        self.hotkeys = None;
+        self.listening_hotkeys = false;
+        let (share, pip) = (self.config.share_hotkey_vk, self.config.pip_hotkey_vk);
+        self.share_down = key_state(share) < 0;
+        self.pip_down = key_state(pip) < 0;
+        if share != 0 || pip != 0 {
+            self.hotkeys = GlobalHotkeys::start(self.proxy.clone(), share, pip)
+                .inspect_err(|error| tracing::warn!(%error, "hotkey thread unavailable")).ok();
+        }
+    }
+
     fn enter_room(&mut self, self_id: PeerId, ticket: String, squad_name: String, is_host: bool) {
         self.feeds.clear();
-        self.hotkeys = GlobalHotkeys::start(self.proxy.clone())
-            .inspect_err(|error| tracing::warn!(%error, "hotkey thread unavailable")).ok();
-        self.f9_down = !self.hotkeys.as_ref().is_some_and(|h| h.f9_registered) && key_state(VK_F9.0) < 0;
-        self.f10_down = !self.hotkeys.as_ref().is_some_and(|h| h.f10_registered) && key_state(VK_F10.0) < 0;
+        self.register_hotkeys();
         self.next_tick = Instant::now() + HOTKEY_INTERVAL;
         let saved_id = self
             .pending_squad_id
@@ -2303,6 +2521,31 @@ impl App {
             WebAction::Join { ticket } => self.start_join(ticket, None),
             WebAction::Leave => self.leave(),
             WebAction::CopyInvite => self.copy_invite(Duration::from_secs(2)),
+            WebAction::ListenHotkeys { enabled } => {
+                if matches!(self.room, RoomState::Active(_)) {
+                    if enabled {
+                        self.listening_hotkeys = true;
+                        self.hotkeys = None;
+                    } else {
+                        self.register_hotkeys();
+                    }
+                }
+            }
+            WebAction::SetHotkeys { share_vk, pip_vk } => {
+                self.config.set_hotkeys(share_vk, pip_vk);
+                if matches!(self.room, RoomState::Active(_)) {
+                    self.register_hotkeys();
+                }
+                self.mark_ui_dirty();
+            }
+            WebAction::CopyTileSnapshot { peer_id } => {
+                let text = self.copy_tile_snapshot(peer_id).unwrap_or_else(|error| {
+                    tracing::warn!(%error, "snapshot unavailable");
+                    "화면을 복사하지 못했습니다. 다시 시도해 주세요".into()
+                });
+                self.notice = Some((text, Instant::now() + Duration::from_secs(3)));
+                self.mark_ui_dirty();
+            }
             WebAction::StartShare => self.set_sharing(true),
             WebAction::StopShare => self.set_sharing(false),
             WebAction::SelectAudioSource { pid } => self.select_audio_source(pid),
@@ -2323,6 +2566,7 @@ impl App {
             WebAction::SetPipPeer { peer_id } => {
                 if self.pip_mode {
                     self.pip_peer_id = peer_id.map(PeerId);
+                    self.sync_audio();
                     self.sync_video_subscriptions(Instant::now());
                 }
             }
@@ -2373,14 +2617,9 @@ impl App {
                 }
             }
             WebAction::ToggleMasterMute => {
-                if let RoomState::Active(room) = &self.room {
+                if matches!(self.room, RoomState::Active(_)) {
                     self.master_muted = !self.master_muted;
-                    if let Some(mixer) = &self.mixer {
-                        for peer in &room.peers {
-                            apply_gain(mixer, peer, self.master_muted);
-                        }
-                    }
-                    self.sync_audio_subscriptions();
+                    self.sync_audio();
                     self.mark_ui_dirty();
                 }
             }
@@ -2388,7 +2627,7 @@ impl App {
             WebAction::Gain { peer_id, gain } => self.gain(&PeerId(peer_id), Some(gain)),
             WebAction::SetViewPrefs {
                 view_layout, split_direction, video_fit, include_self_in_grid,
-                split_ratio, spotlight_ratio, minimal_hud, dock_auto_hide,
+                split_ratio, spotlight_ratio, minimal_hud, dock_auto_hide, focus_audio,
             } => {
                 let previous_demand = self.preview_demand();
                 let c = &mut self.config;
@@ -2403,6 +2642,7 @@ impl App {
                 c.spotlight_ratio = spotlight_ratio.unwrap_or(c.spotlight_ratio);
                 c.minimal_hud = minimal_hud.unwrap_or(c.minimal_hud);
                 c.dock_auto_hide = dock_auto_hide.unwrap_or(c.dock_auto_hide);
+                c.focus_audio = focus_audio.unwrap_or(c.focus_audio);
                 c.normalize_view();
                 if let Some(fit) = video_fit.filter(|fit| *fit != c.video_fit) {
                     c.video_fit = fit;
@@ -2432,7 +2672,12 @@ impl App {
         };
         let size = renderer.dimensions();
         if let Some((_, rects)) = self.pending_tile_layout.take_if(|(vp, _)| viewport_matches(*vp, size)) {
+            let main_changed = self.config.focus_audio && self.config.view_layout == "spotlight"
+                && self.tile_rects.first().map(|r| &r.peer_id) != rects.first().map(|r| &r.peer_id);
             self.tile_rects = rects;
+            if main_changed {
+                self.sync_audio();
+            }
             self.tile_viewport = size;
             self.sync_preview_visibility();
             self.redraw_video();
@@ -2461,6 +2706,9 @@ impl App {
             },
             res: if peer.height > 0 { format!("{}p", peer.height) } else { String::new() },
             ready: feed.is_some_and(|feed| feed.rendered),
+            rx_mbps: format!("{:.1}", feed.map_or(0.0, |f| f.stats.mbps())),
+            drop_pct: format!("{:.1}", feed.map_or(0.0, |f| f.stats.drop_pct())),
+            decoder: feed.and_then(|f| f.decoder.as_ref()).map_or("", |d| d.output.backend()),
         }
     }
 
@@ -2567,6 +2815,9 @@ impl App {
             spotlight_ratio: self.config.spotlight_ratio,
             minimal_hud: self.config.minimal_hud,
             dock_auto_hide: self.config.dock_auto_hide,
+            focus_audio: self.config.focus_audio,
+            share_hotkey_vk: self.config.share_hotkey_vk,
+            pip_hotkey_vk: self.config.pip_hotkey_vk,
             selected_is_monitor: self.selected.as_ref().is_some_and(|w| w.is_monitor),
             selected_window_id: self.selected.as_ref().map_or(0, |w| w.hwnd),
             selected_window_title: self.selected.as_ref().filter(|w| valid_target(w))
@@ -2640,13 +2891,10 @@ impl App {
                             peer.audio_muted_by_me = prefs.audio_muted;
                             peer.video_paused_by_me = prefs.video_paused_by_me;
                         }
-                        if let Some(mixer) = &self.mixer {
-                            apply_gain(mixer, peer, self.master_muted);
-                        }
                         self.feeds.insert(peer_id, Feed::new(None));
                     }
                 }
-                self.sync_audio_subscriptions();
+                self.sync_audio();
                 self.sync_video_subscriptions(Instant::now());
                 self.mark_ui_dirty();
             }
@@ -2676,9 +2924,7 @@ impl App {
                         peer.video_live = video_live;
                         peer.audio_live = audio_live;
                         if let Some(mixer) = &self.mixer {
-                            if audio_live {
-                                apply_gain(mixer, peer, self.master_muted);
-                            } else {
+                            if !audio_live {
                                 mixer.remove_peer(&peer_id);
                             }
                         }
@@ -2714,6 +2960,7 @@ impl App {
             }
             NetEvent::VideoFrameDropped { peer_id } => {
                 if let Some(feed) = self.feeds.get_mut(&peer_id).filter(|f| !f.remote_paused) {
+                    feed.stats.record(Instant::now(), 0, false);
                     // Invalidate queued output too. poll_video retries until an IDR arrives.
                     feed.begin_recovery();
                 }
@@ -2764,23 +3011,22 @@ impl App {
                 let Some(renderer) = self.desktop.as_ref().and_then(|d| d.renderer.as_ref()) else {
                     return;
                 };
-                if let Err(error) = feed.receive(renderer, frame, &self.decoded_wake_queued, &self.proxy) {
+                let bytes = frame.payload.len();
+                let result = feed.receive(renderer, frame, &self.decoded_wake_queued, &self.proxy);
+                feed.stats.record(Instant::now(), bytes, matches!(result, Ok(true)));
+                if let Err(error) = result {
                     feed.recover(error);
                 }
             }
             NetEvent::AudioPacketReceived { peer_id, packet } => {
-                if !self.master_muted
-                    && self.peer(&peer_id).is_some_and(|p| p.audio_live && !p.audio_muted_by_me)
+                if self.peer(&peer_id).is_some_and(|p| p.audio_live
+                    && !effective_muted(p, self.master_muted, self.active_focus_audio_peer()))
                 {
                     if self.mixer.is_none() {
                         match SquadAudioMixer::start() {
                             Ok(mixer) => {
-                                if let RoomState::Active(room) = &self.room {
-                                    for peer in &room.peers {
-                                        apply_gain(&mixer, peer, self.master_muted);
-                                    }
-                                }
                                 self.mixer = Some(mixer);
+                                self.apply_gains();
                             }
                             Err(err) => tracing::warn!(%err, "mixer unavailable"),
                         }
@@ -2881,6 +3127,7 @@ impl App {
                 feed.recover(anyhow::anyhow!("decoder stalled"));
                 feed.last_kf_request = None;
             }
+            feed.stats.expire(now);
             peer.fps = feed.delivered_fps(now);
             // Decode through the grace period, but don't repaint a hidden feed.
             changed |= std::mem::take(&mut feed.updated) && feed.hide_pause_at.is_none();
@@ -2913,7 +3160,7 @@ impl App {
         for feed in self.feeds.values_mut() {
             // Textures created by the removed device cannot be reused on another device.
             feed.reset();
-            feed.cpu = false;
+            feed.force_cpu = false;
             feed.last_kf_request = None;
         }
         // Drop the old DirectComposition target before binding the same HWND again.
@@ -2970,7 +3217,7 @@ impl App {
         } else {
             (1.0_f32, 1.0_f32)
         };
-        let mut tiles: Vec<(TileRect, &Arc<ID3D11Texture2D>)> = Vec::new();
+        let mut tiles = Vec::with_capacity(self.tile_rects.len());
         let mut ids = Vec::with_capacity(self.tile_rects.len());
         for dom in &self.tile_rects {
             let rect = TileRect {
@@ -2981,7 +3228,7 @@ impl App {
             };
             if dom.peer_id == "__self__" {
                 if let Some(tex) = self_tex.as_ref() {
-                    tiles.push((rect, tex));
+                    tiles.push((rect, tex, dom.view));
                     ids.push(None);
                 }
             } else {
@@ -2991,7 +3238,7 @@ impl App {
                     debug_assert!(feed.awaiting_keyframe
                         || feed.preset.is_some_and(|preset|
                             (frame.width, frame.height) == (preset.width(), preset.height())));
-                    tiles.push((rect, &frame.texture));
+                    tiles.push((rect, &frame.texture, dom.view));
                     ids.push(Some(id));
                 }
             }
@@ -3007,20 +3254,33 @@ impl App {
         Ok(())
     }
 
+    fn poll_hotkeys(&mut self) {
+        let share = self.config.share_hotkey_vk;
+        let pip = self.config.pip_hotkey_vk;
+        let poll_share = share != 0 && !self.hotkeys.as_ref().is_some_and(|h| h.share_registered);
+        let poll_pip = pip != 0 && !self.hotkeys.as_ref().is_some_and(|h| h.pip_registered);
+        if !poll_share && !poll_pip {
+            return;
+        }
+        let modified = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+            .into_iter().any(|vk| key_state(vk.0) < 0);
+        let toggle_share = poll_share && hotkey_pressed(key_state(share), modified, &mut self.share_down);
+        let toggle_pip = poll_pip && hotkey_pressed(key_state(pip), modified, &mut self.pip_down);
+        if toggle_share {
+            self.set_sharing(!self.live);
+        }
+        if toggle_pip {
+            self.set_pip(!self.pip_mode);
+        }
+    }
+
     fn pump(&mut self, events: &ActiveEventLoop) {
         let now = Instant::now();
         if now >= self.next_tick {
             let in_room = matches!(self.room, RoomState::Active(_));
             self.next_tick = now + if in_room { HOTKEY_INTERVAL } else { LOBBY_INTERVAL };
-            if in_room && !self.hotkeys.as_ref().is_some_and(|h| h.f9_registered)
-                && hotkey_pressed(key_state(VK_F9.0), &mut self.f9_down)
-            {
-                self.set_sharing(!self.live);
-            }
-            if in_room && !self.hotkeys.as_ref().is_some_and(|h| h.f10_registered)
-                && hotkey_pressed(key_state(VK_F10.0), &mut self.f10_down)
-            {
-                self.set_pip(!self.pip_mode);
+            if in_room && !self.listening_hotkeys {
+                self.poll_hotkeys();
             }
             if let Some(d) = &self.desktop {
                 self.minimize(d.video_window.is_minimized().unwrap_or(false));
@@ -3078,19 +3338,22 @@ impl App {
     }
 }
 
-fn apply_gain(mixer: &SquadAudioMixer, peer: &RemotePeer, master_muted: bool) {
-    let effective_muted = master_muted || peer.audio_muted_by_me;
-    mixer.set_peer_gain(&peer.id, effective_muted, peer.audio_volume);
+fn effective_muted(peer: &RemotePeer, master_muted: bool, focus: Option<&PeerId>) -> bool {
+    master_muted || peer.audio_muted_by_me || focus.is_some_and(|id| id != &peer.id)
+}
+
+fn apply_gain(mixer: &SquadAudioMixer, peer: &RemotePeer, master_muted: bool, focus: Option<&PeerId>) {
+    mixer.set_peer_gain(&peer.id, effective_muted(peer, master_muted, focus), peer.audio_volume);
 }
 
 impl ApplicationHandler<AppWake> for App {
     fn user_event(&mut self, events: &ActiveEventLoop, event: AppWake) {
         match event {
-            AppWake::Hotkey(id) => {
-                if matches!(self.room, RoomState::Active(_)) {
+            AppWake::Hotkey(id, vk) => {
+                if !self.listening_hotkeys && matches!(self.room, RoomState::Active(_)) {
                     match id {
-                        HOTKEY_F9 => self.set_sharing(!self.live),
-                        HOTKEY_F10 => self.set_pip(!self.pip_mode),
+                        HOTKEY_SHARE if vk == self.config.share_hotkey_vk => self.set_sharing(!self.live),
+                        HOTKEY_PIP if vk == self.config.pip_hotkey_vk => self.set_pip(!self.pip_mode),
                         _ => {}
                     }
                 }
@@ -3172,7 +3435,12 @@ impl ApplicationHandler<AppWake> for App {
                 d.sync_ui_to_video();
                 d.request_layout();
             }
-            (true, WindowEvent::Moved(_)) if !self.minimized => d.sync_ui_to_video(),
+            (true, WindowEvent::Moved(_)) if !self.minimized => {
+                if self.pip_mode {
+                    d.remember_pip(&mut self.config);
+                }
+                d.sync_ui_to_video();
+            }
             (true, WindowEvent::Resized(size)) => {
                 let minimized = d.video_window.is_minimized().unwrap_or(false)
                     || size.width == 0
@@ -3214,6 +3482,11 @@ impl ApplicationHandler<AppWake> for App {
     }
 
     fn exiting(&mut self, _events: &ActiveEventLoop) {
+        if self.pip_mode {
+            if let Some(desktop) = &self.desktop {
+                desktop.remember_pip(&mut self.config);
+            }
+        }
         self.save();
         self.capture = None;
         self.audio = None;
@@ -3384,28 +3657,42 @@ mod tests {
     }
 
     #[test]
-    fn f9_accepts_short_taps_and_ignores_repeats_until_release() {
+    fn modified_polling_consumes_taps_and_held_keys_until_release() {
+        let mut down = false;
+        assert!(!hotkey_pressed(1, true, &mut down));
+        assert!(!down);
+        assert!(!hotkey_pressed(i16::MIN | 1, true, &mut down));
+        assert!(down);
+        // Ctrl is released while the action key remains down.
+        assert!(!hotkey_pressed(i16::MIN, false, &mut down));
+        assert!(!hotkey_pressed(0, false, &mut down));
+        assert!(hotkey_pressed(i16::MIN | 1, false, &mut down));
+        assert!(!hotkey_pressed(0, true, &mut down));
+        assert!(hotkey_pressed(1, false, &mut down));
+    }
+
+    #[test]
+    fn hotkey_accepts_short_taps_and_ignores_repeats_until_release() {
         let mut down = true;
-        assert!(!hotkey_pressed(i16::MIN | 1, &mut down));
-        assert!(!hotkey_pressed(0, &mut down));
-        assert!(hotkey_pressed(1, &mut down));
-        assert!(hotkey_pressed(i16::MIN, &mut down));
-        assert!(!hotkey_pressed(i16::MIN | 1, &mut down));
-        assert!(!hotkey_pressed(0, &mut down));
-        assert!(hotkey_pressed(i16::MIN | 1, &mut down));
+        assert!(!hotkey_pressed(i16::MIN | 1, false, &mut down));
+        assert!(!hotkey_pressed(0, false, &mut down));
+        assert!(hotkey_pressed(1, false, &mut down));
+        assert!(hotkey_pressed(i16::MIN, false, &mut down));
+        assert!(!hotkey_pressed(i16::MIN | 1, false, &mut down));
+        assert!(!hotkey_pressed(0, false, &mut down));
+        assert!(hotkey_pressed(i16::MIN | 1, false, &mut down));
     }
 
     #[test]
     fn audio_subscription_tracks_effective_mute_across_video_resets() {
         let mut feed = Feed::new(None);
-        assert_eq!(feed.update_audio_subscription(false, false), None);
-        assert_eq!(feed.update_audio_subscription(false, true), Some(true));
+        assert_eq!(feed.update_audio_subscription(false), None);
+        assert_eq!(feed.update_audio_subscription(true), Some(true));
         feed.reset();
-        assert_eq!(feed.update_audio_subscription(true, true), None);
-        assert_eq!(feed.update_audio_subscription(true, false), None);
-        assert_eq!(feed.update_audio_subscription(false, false), Some(false));
-        assert_eq!(feed.update_audio_subscription(true, false), Some(true));
-        assert_eq!(feed.update_audio_subscription(false, true), None);
+        assert_eq!(feed.update_audio_subscription(true), None);
+        assert_eq!(feed.update_audio_subscription(false), Some(false));
+        assert_eq!(feed.update_audio_subscription(true), Some(true));
+        assert_eq!(feed.update_audio_subscription(true), None);
         assert!(!feed.remote_paused);
     }
 
@@ -3489,6 +3776,31 @@ mod tests {
     }
 
     #[test]
+    fn audio_focus_tracks_spotlight_solo_and_pip_without_changing_preferences() {
+        let mut room = viewing_room();
+        let a = PeerId("a".into());
+        let b = PeerId("b".into());
+        room.peers[0].audio_muted_by_me = true;
+        room.peers[1].set_audio_volume(0.75);
+        assert_eq!(primary_remote(&room, false, None, None), None);
+        assert_eq!(primary_remote(&room, false, None, Some("b")), Some(&b));
+        room.toggle_focus(a.clone());
+        let focus = primary_remote(&room, false, None, None);
+        assert_eq!(focus, Some(&a));
+        assert!(effective_muted(&room.peers[0], false, focus));
+        assert!(effective_muted(&room.peers[1], false, focus));
+        assert_eq!(primary_remote(&room, true, Some(&b), None), Some(&b));
+        room.toggle_focus(PeerId("__self__".into()));
+        assert_eq!(primary_remote(&room, false, None, Some("a")), None);
+        room.layout = LayoutMode::AutoGrid;
+        let focus = primary_remote(&room, false, None, None);
+        assert!(effective_muted(&room.peers[0], false, focus));
+        assert!(!effective_muted(&room.peers[1], false, focus));
+        assert!(effective_muted(&room.peers[1], true, focus));
+        assert_eq!(room.peers[1].audio_volume, 0.75);
+    }
+
+    #[test]
     fn grid_focus_spotlight_and_pip_select_only_eligible_streams() {
         let a = PeerId("a".into());
         let b = PeerId("b".into());
@@ -3515,6 +3827,21 @@ mod tests {
     }
 
     #[test]
+    fn receive_rate_and_frame_loss_age_out_when_idle() {
+        let now = Instant::now();
+        let mut stats = ReceiveStats::default();
+        stats.record(now, 500_000, true);
+        stats.record(now + Duration::from_millis(500), 0, false);
+        assert_eq!(stats.mbps(), 4.0);
+        assert_eq!(stats.drop_pct(), 50.0);
+        stats.expire(now + Duration::from_secs(1));
+        assert_eq!(stats.mbps(), 0.0);
+        assert_eq!(stats.drop_pct(), 50.0);
+        stats.expire(now + Duration::from_secs(11));
+        assert_eq!(stats.drop_pct(), 0.0);
+    }
+
+    #[test]
     fn frame_count_expires_without_changing_the_negotiated_preset() {
         let mut feed = Feed::new(Some(StreamPreset::P1440Fps60));
         let start = Instant::now();
@@ -3536,6 +3863,14 @@ mod tests {
         feed.reset();
         assert!(!feed.request_due(now + Duration::from_millis(749)));
         assert!(feed.request_due(now + Duration::from_millis(750)));
+    }
+
+    #[test]
+    fn tile_views_default_each_omitted_coordinate() {
+        let rect: DomTileRect = serde_json::from_str(
+            r#"{"peerId":"b","x":0,"y":0,"width":640,"height":360,"zoom":2.5,"cx":0.75}"#,
+        ).unwrap();
+        assert_eq!(rect.view, TileView { zoom: 2.5, cx: 0.75, cy: 0.5 });
     }
 
     #[test]
@@ -3608,9 +3943,20 @@ mod tests {
                 WebAction::SetViewPrefs {
                     view_layout: None, split_direction: None, video_fit: Some(VideoFit::Cover),
                     include_self_in_grid: None, split_ratio: None, spotlight_ratio: None,
-                    minimal_hud: Some(true), dock_auto_hide: Some(false),
+                    minimal_hud: Some(true), dock_auto_hide: Some(false), focus_audio: None,
                 },
             ),
+            (
+                r#"{"type":"setViewPrefs","focusAudio":true}"#,
+                WebAction::SetViewPrefs {
+                    view_layout: None, split_direction: None, video_fit: None,
+                    include_self_in_grid: None, split_ratio: None, spotlight_ratio: None,
+                    minimal_hud: None, dock_auto_hide: None, focus_audio: Some(true),
+                },
+            ),
+            (r#"{"type":"copyTileSnapshot","peerId":"p"}"#, WebAction::CopyTileSnapshot { peer_id: "p".into() }),
+            (r#"{"type":"listenHotkeys","enabled":true}"#, WebAction::ListenHotkeys { enabled: true }),
+            (r#"{"type":"setHotkeys","shareVk":0,"pipVk":113}"#, WebAction::SetHotkeys { share_vk: 0, pip_vk: 113 }),
             (r#"{"type":"dismissError"}"#, WebAction::DismissError),
             (
                 r#"{"type":"tileRects","viewportWidth":1920,"viewportHeight":1080,"rects":[{"peerId":"p1","x":10,"y":50,"width":640,"height":360}]}"#,
@@ -3623,6 +3969,7 @@ mod tests {
                         y: 50.0,
                         width: 640.0,
                         height: 360.0,
+                        view: TileView::default(),
                     }],
                 },
             ),
@@ -3646,6 +3993,29 @@ mod tests {
         assert!(is_app_document("hgv://localhost/index.html"));
         assert!(!is_app_document("https://hgv.localhost.example.com/index.html"));
         assert!(!is_app_document("http://hgv.localhost/other.html"));
+    }
+
+    #[test]
+    fn pip_bounds_use_destination_dpi_at_the_right_and_bottom_edges() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let point = POINT { x: 1480, y: 792 };
+        for (dpi, x, y, width, height) in [
+            (96, 1480, 792, 440, 248),
+            (120, 1370, 730, 550, 310),
+            (144, 1260, 668, 660, 372),
+        ] {
+            assert_eq!(pip_bounds(point, dpi, work),
+                (PhysicalPosition::new(x, y), PhysicalSize::new(width, height)));
+        }
+    }
+
+    #[test]
+    fn pip_position_respects_negative_monitors_and_work_area() {
+        let work = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
+        let position = |x, y| pip_bounds(POINT { x, y }, DEFAULT_DPI, work).0;
+        assert_eq!(position(-800, 40), PhysicalPosition::new(-800, 40));
+        assert_eq!(position(1440, 1200), PhysicalPosition::new(-440, 792));
+        assert_eq!(position(-5000, -77), PhysicalPosition::new(-1920, 0));
     }
 
     #[test]
@@ -3679,6 +4049,7 @@ mod tests {
         let telemetry = || UiPeerTelemetry {
             id: "p1".into(), rtt: 28, fps: 30, res: "720p".into(), ready: true,
             path: "direct", stale_ms: 0, recovering: false,
+            rx_mbps: "6.2".into(), drop_pct: "0.2".into(), decoder: "hw",
         };
         let patch = UiStatePatch {
             self_id: "me".into(),
@@ -3699,6 +4070,9 @@ mod tests {
             master_muted: true,
             active_receivers: 2,
             dock_auto_hide: true,
+            focus_audio: true,
+            share_hotkey_vk: 120,
+            pip_hotkey_vk: 0,
             selected_is_monitor: false,
             self_preview: false,
             copied: false,
@@ -3731,10 +4105,10 @@ mod tests {
         });
         let expected_peer = json!({
             "id":"p1","rtt":28,"fps":30,"res":"720p","ready":true,"name":"a",
-            "path":"direct","staleMs":0,"recovering":false,
+            "path":"direct","staleMs":0,"recovering":false,"rxMbps":"6.2","dropPct":"0.2","decoder":"hw",
             "volume":80,"muted":false,"paused":false,"videoLive":true
         });
-        assert_eq!(to_value(patch).unwrap(), json!({
+        let mut expected = json!({
             "selfId":"me", "isMaximized":true, "selectSourceRequest":7, "mode":"room",
             "squadName":"team", "nickname":"player", "error":"", "notice":"방장 변경", "live":true,
             "preset":"P720Fps30", "bitrateMbps":"2.5","uploadMbps":"5.0", "gameAudio":true,
@@ -3747,7 +4121,11 @@ mod tests {
             "savedSquads":[{"id":"s","name":"team","role":"방장","lastUsed":"now"}],
             "windows":[expected_window],
             "peers":[expected_peer]
-        }));
+        });
+        expected["focusAudio"] = json!(true);
+        expected["shareHotkeyVk"] = json!(120);
+        expected["pipHotkeyVk"] = json!(0);
+        assert_eq!(to_value(patch).unwrap(), expected);
         let stats = UiTelemetryPatch {
             bitrate_mbps: "2.5".into(), upload_mbps: "5.0".into(),
             active_receivers: 2, peers: vec![telemetry()],
@@ -3755,7 +4133,7 @@ mod tests {
         assert_eq!(to_value(stats).unwrap(), json!({
             "bitrateMbps":"2.5","uploadMbps":"5.0","activeReceivers":2,
             "peers":[{"id":"p1","rtt":28,"fps":30,"res":"720p","ready":true,
-                "path":"direct","staleMs":0,"recovering":false}]
+                "path":"direct","staleMs":0,"recovering":false,"rxMbps":"6.2","dropPct":"0.2","decoder":"hw"}]
         }));
         let url = "data:image/png;base64,AA==";
         let thumbs = HashMap::from([("42".to_owned(), url.to_owned())]);

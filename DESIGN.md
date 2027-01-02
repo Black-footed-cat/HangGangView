@@ -6,7 +6,7 @@ The undecorated video window owns the DirectComposition swapchain. An owned WebV
 
 The offline UI loads embedded HTML and Pretendard fonts from `hgv://localhost/`. The source picker lists all eligible windows and displays. A worker generates 240 × 135 GDI thumbnails for the first 24 entries. Monitor previews use the display rectangle in virtual desktop coordinates, including negative origins. Selection and thumbnail keys distinguish HWND from HMONITOR. Starting a monitor share invalidates outstanding thumbnail jobs, suppresses new ones and clears cached images.
 
-When a maximized titlebar drag crosses the movement threshold, the owner restores under the pointer using the original horizontal anchor, clamped to the current work area. The overlay follows before native dragging starts. While sharing, a second click on the close button within three seconds confirms exit. A room-scoped message thread registers F9 and F10 with repeat suppression. Each unavailable shortcut falls back to polling independently.
+When a maximized titlebar drag crosses the movement threshold, the owner restores under the pointer using the original horizontal anchor, clamped to the current work area. The overlay follows before native dragging starts. While sharing, a second click on the close button within three seconds confirms exit. A room-scoped message thread registers the configured share and PIP keys with repeat suppression. F9 and F10 are the defaults. Each unavailable shortcut falls back to polling independently. A zero key disables both paths for that action. Both paths pause while the user chooses a new key.
 
 ## Capture and playback
 
@@ -18,7 +18,11 @@ Preview and decoder workers coalesce frame events to wake the UI. The in-room wa
 
 ## Viewing
 
-The titlebar switches feeds. Auto, quad and spotlight layouts use the same tile measurements. Contain preserves the complete picture with a `#11141C` matte. Cover crops around the center. Mini PIP opens at 440 × 248 logical pixels and restores the original monitor and logical size on exit.
+The titlebar switches feeds. Auto, quad and spotlight layouts use the same tile measurements. Contain preserves the complete picture with a `#11141C` matte. Cover crops around the center. Mini PIP opens at 440 × 248 logical pixels. Its saved physical position is clamped to the nearest monitor work area. Exiting restores the original monitor and logical size.
+
+Zoom and pan adjust the existing UV scale and offset in the tile constant buffer. The UI coalesces pointer updates into one layout report per animation frame. The renderer keeps the full source texture available. Only a screenshot request creates a staging texture and reads back the full NV12 frame for conversion to a top-down 32-bit clipboard DIB.
+
+The focus audio preference applies to mixer gain, packet admission and subscriptions. In spotlight mode the first tile in display order determines the main peer when there is no explicit focus. The stored volume and mute settings remain independent of the selected screen. Diagnostics count incoming video payload bytes over one second. The ten-second frame loss window counts network drops and frames rejected before entering the decoder queue.
 
 The dock hides by default after 2.8 seconds of pointer inactivity outside it while video is visible. PIP, popovers and the mixer suspend this behavior. The bottom 84 px and keyboard input reveal the dock. Each transition adjusts the stage by 70 px and schedules a fresh tile measurement. The View menu persists this preference.
 

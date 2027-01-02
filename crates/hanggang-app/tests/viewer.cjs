@@ -26,7 +26,7 @@ function mount(native) {
   window.eval(script);
   const $ = selector => window.document.querySelector(selector);
   const all = selector => [...window.document.querySelectorAll(selector)];
-  const key = key => window.dispatchEvent(new window.KeyboardEvent("keydown", { key }));
+  const key = (key, opts = {}) => window.dispatchEvent(new window.KeyboardEvent("keydown", { key, ...opts }));
   const ids = () => all(".tile").map(el => el.dataset.peerId);
   const layout = expected => assert.equal($(".tile-grid")?.dataset.layout, expected);
   const mouse = (selector, type, opts = {}) => {
@@ -415,7 +415,248 @@ function timedControls() {
   close();
 }
 
+async function spectatorControls() {
+  const { window, $, ids, key, messages, mouse, resize, close } = mount(true);
+  const tick = () => new Promise(resolve => window.requestAnimationFrame(resolve));
+  const { update, updateTelemetry } = window.__hgv;
+  const peers = ["a", "b", "c"].map(id => ({
+    id, name: id, videoLive: true, ready: true, volume: 72, muted: id === "b",
+  }));
+  const a = '.tile[data-peer-id="a"]';
+  const b = '.tile[data-peer-id="b"]';
+  const layouts = () => messages.filter(m => m.type === "tileRects");
+  const view = () => {
+    const { zoom, cx, cy } = layouts().at(-1).rects.find(r => r.peerId === "a");
+    return [zoom, cx, cy];
+  };
+  const releaseAlt = () => window.dispatchEvent(new window.KeyboardEvent("keyup", { key: "Alt" }));
+  const center = { clientX: 400, clientY: 225 };
+  const wheel = (deltaY = -1) => mouse(a, "wheel", { ...center, altKey: true, deltaY });
+  resize(800, 450);
+  update({ mode: "room", peers, live: true });
+  await tick();
+  assert.deepEqual(view(), [1, 0.5, 0.5]);
+  mouse(a, "pointermove", center);
+  key("Alt"); await tick();
+  assert.deepEqual(view(), [2.5, 0.5, 0.5]);
+  const count = layouts().length;
+  mouse(a, "pointermove", { altKey: true, clientX: 100, clientY: 50 });
+  mouse(a, "pointermove", { altKey: true, clientX: 200, clientY: 90 });
+  await tick();
+  assert.equal(layouts().length, count + 1);
+  assert.deepEqual(view(), [2.5, 0.25, 0.2]);
+  releaseAlt(); await tick();
+  assert.equal(view()[0], 1);
+  // Both key events can go to another window. Pointer modifiers must suffice.
+  mouse(a, "pointermove", { ...center, altKey: true }); await tick();
+  assert.deepEqual(view(), [2.5, 0.5, 0.5]);
+  mouse(a, "pointermove", { ...center, altKey: false }); await tick();
+  assert.deepEqual(view(), [1, 0.5, 0.5]);
+  key("Alt"); await tick();
+  window.dispatchEvent(new window.Event("blur")); await tick();
+  assert.equal(view()[0], 1);
+  const input = window.document.createElement("input");
+  window.document.body.append(input);
+  input.focus(); mouse(a, "pointermove", center); key("Alt"); wheel(); await tick();
+  assert.equal(view()[0], 1);
+  input.remove(); releaseAlt();
+
+  key("Alt"); wheel(); releaseAlt(); await tick();
+  assert.deepEqual(view(), [1.25, 0.5, 0.5]);
+  assert.match($(a + " .zoom-reset").textContent, /1\.25× · 초기화/);
+  for (let i = 0; i < 15; i++) wheel();
+  await tick();
+  assert.equal(view()[0], 4);
+  wheel(1); await tick();
+  assert.equal(view()[0], 3.75);
+  key("Alt"); mouse(a, "pointermove", { altKey: true, clientX: 10 }); await tick();
+  assert.deepEqual(view(), [3.75, 0.5, 0.5]);
+  releaseAlt();
+  mouse(a, "pointerdown", center);
+  mouse(a, "pointermove", { clientX: 560, clientY: 135 });
+  mouse(a, "pointerup"); $(a).click(); await tick();
+  assert.ok(view()[1] < 0.5 && view()[2] > 0.5);
+  assert.deepEqual(ids(), ["a", "b", "c"]);
+  key("r"); await tick(); assert.deepEqual(view(), [1, 0.5, 0.5]);
+  wheel(); $(".zoom-reset").click(); await tick();
+  assert.equal($(".zoom-reset"), null);
+  wheel(); mouse(a, "dblclick"); await tick();
+  assert.equal(view()[0], 1);
+
+  $("#dockMixer").click();
+  $("#mixerFocusAudio").click();
+  assert.deepEqual(messages.at(-1), { type: "setViewPrefs", focusAudio: true });
+  assert.equal($("#mixerFocusAudio").getAttribute("aria-checked"), "true");
+  $("#dockCloseMixer").click(); $("#dockView").click();
+  const focus = $('[data-pref="focusAudio"]');
+  assert.equal(focus.getAttribute("aria-checked"), "true");
+  focus.click();
+  assert.deepEqual(messages.at(-1), { type: "setViewPrefs", focusAudio: false });
+  assert.equal($("#mixerFocusAudio").getAttribute("aria-checked"), "false");
+  assert.ok($(b).classList.contains("muted"));
+  assert.equal(messages.some(m => m.type === "mute"), false);
+
+  const bind = (action, k, opts) => {
+    $('[data-hotkey="' + action + 'HotkeyVk"]').click();
+    assert.deepEqual(messages.at(-1), { type: "listenHotkeys", enabled: true });
+    key(k, opts);
+    return messages.at(-1);
+  };
+  assert.deepEqual(bind("share", "F7"), { type: "setHotkeys", shareVk: 118, pipVk: 121 });
+  assert.equal($("#dockShare .keycap").textContent, "F7");
+  assert.deepEqual(bind("pip", "Delete"), { type: "setHotkeys", shareVk: 118, pipVk: 0 });
+  assert.deepEqual(bind("share", "Backspace"), { type: "setHotkeys", shareVk: 0, pipVk: 0 });
+  assert.ok($("#dockShare .keycap").hidden);
+  assert.deepEqual(bind("share", "K"), { type: "setHotkeys", shareVk: 75, pipVk: 0 });
+  assert.deepEqual(bind("share", "a", { code: "KeyQ" }), { type: "setHotkeys", shareVk: 0x41, pipVk: 0 });
+  assert.equal($("#dockShare .keycap").textContent, "A");
+  assert.equal(bind("share", "7", { code: "Digit3" }).shareVk, 0x37);
+  assert.equal(bind("share", "7", { code: "Numpad7" }).shareVk, 0x37);
+  assert.deepEqual(bind("share", "ㅁ", { code: "KeyA" }), { type: "setHotkeys", shareVk: 0x41, pipVk: 0 });
+  assert.equal(bind("pip", "ㅈ", { code: "KeyW", isComposing: true }).pipVk, 0x57);
+  assert.deepEqual(bind("pip", "Escape"), { type: "listenHotkeys", enabled: false });
+  $("#resetHotkeys").click();
+  assert.deepEqual(messages.at(-1), { type: "setHotkeys", shareVk: 120, pipVk: 121 });
+  assert.equal($("#dockShare .keycap").textContent, "F9");
+  update({ shareHotkeyVk: 116, pipHotkeyVk: 117 });
+  assert.equal($("#dockShare .keycap").textContent, "F5");
+  assert.match($("#btnPip").title, /F6/);
+  $("#dockView").click();
+
+  $(a + " .tile-hud [data-snapshot]").click();
+  assert.deepEqual(messages.at(-1), { type: "copyTileSnapshot", peerId: "a" });
+  mouse(b, "contextmenu", { button: 2, ...center });
+  $(".tile-menu [data-snapshot]").click();
+  assert.deepEqual(messages.at(-1), { type: "copyTileSnapshot", peerId: "b" });
+  assert.equal($(".tile-menu"), null);
+  mouse(a, "contextmenu", { button: 2, ...center });
+  $(".tile-menu [data-menu-mute]").click();
+  assert.deepEqual(messages.at(-1), { type: "mute", peerId: "a" });
+  mouse(b, "contextmenu", { button: 2, ...center });
+  $(".tile-menu [data-menu-focus]").click();
+  assert.deepEqual(messages.at(-1), { type: "toggleFocus", peerId: "b" });
+  key("0");
+  $("#selfPreview [data-snapshot]").click();
+  assert.deepEqual(messages.at(-1), { type: "copyTileSnapshot", peerId: "__self__" });
+
+  const stats = { id: "a", path: "direct", rtt: 12, fps: 60, res: "1080p", rxMbps: "6.2", dropPct: "0.2", decoder: "hw" };
+  updateTelemetry({ peers: [stats] });
+  $(a + " .tile-stats").click();
+  const card = $(a + " .diagnostics");
+  for (const text of ["직접 P2P · 12ms", "1080p · 60fps", "6.2 Mbps", "0.2%", "하드웨어"]) {
+    assert.ok(card.textContent.includes(text), text);
+  }
+  updateTelemetry({ peers: [{ ...stats, path: "relay", rtt: 78, decoder: "cpu" }] });
+  assert.match(card.textContent, /릴레이 경유 · 78ms/);
+  assert.match(card.textContent, /소프트웨어/);
+  updateTelemetry({ peers: [{ ...stats, decoder: "" }] });
+  assert.match(card.textContent, /대기 중/);
+  assert.doesNotMatch(card.textContent, /하드웨어|소프트웨어/);
+  updateTelemetry({ peers: [{ ...stats, decoder: "cpu" }] });
+  assert.match(card.textContent, /소프트웨어/);
+  assert.doesNotMatch(card.textContent, /하드웨어/);
+  key("Escape"); assert.equal($(".diagnostics"), null);
+  $(a + " .tile-stats").click(); mouse("#workspace", "pointerdown");
+  assert.equal($(".diagnostics"), null);
+
+  mouse(a + " .peer-pill", "pointerdown");
+  mouse(b, "pointermove");
+  assert.ok($(b).classList.contains("drop-target"));
+  mouse(b, "pointerup"); await tick();
+  assert.deepEqual(ids(), ["b", "a", "c"]);
+  assert.deepEqual(layouts().at(-1).rects.map(r => r.peerId), ["b", "a", "c", "__self__"]);
+  update({ peers, includeSelfInGrid: true });
+  assert.deepEqual(ids(), ["b", "a", "c", "__self__"]);
+  mouse(".self-stage .peer-pill", "pointerdown"); mouse(a, "pointerup");
+  assert.deepEqual(ids(), ["b", "__self__", "c", "a"]);
+  update({ viewLayout: "spotlight", includeSelfInGrid: false, focusedPeerId: "__self__" });
+  const spotlight = ["__self__", "b", "c", "a"];
+  assert.deepEqual(ids(), spotlight);
+  const focusCount = () => messages.filter(m => m.type === "toggleFocus").length;
+  const beforeDrag = focusCount();
+  for (const [from, to] of [[".self-stage", a], [a, ".self-stage"]]) {
+    mouse(from + " .peer-pill", "pointerdown");
+    mouse(to, "pointermove");
+    assert.equal($(".drop-target"), null);
+    mouse(to, "pointerup");
+    assert.deepEqual(ids(), spotlight);
+    assert.equal(focusCount(), beforeDrag);
+  }
+  mouse(b + " .peer-pill", "pointerdown"); mouse(a, "pointerup");
+  assert.deepEqual(ids(), ["__self__", "a", "c", "b"]);
+  update({ includeSelfInGrid: true });
+  mouse(".self-stage .peer-pill", "pointerdown"); mouse(a, "pointerup");
+  assert.equal(ids()[0], "a");
+  assert.ok(ids().includes("__self__"));
+  update({ mode: "lobby", peers: [] }); update({ mode: "room", peers });
+  assert.deepEqual(ids(), ["a", "b", "c", "__self__"]);
+  close();
+}
+
+async function pipDpi() {
+  const { window, messages, resize, close } = mount(true);
+  window.__hgv.update({ mode: "room", pipMode: true, peers: [{ id: "a", name: "A", videoLive: true }] });
+  window.innerWidth = 440;
+  window.innerHeight = 248;
+  for (const [dpi, width, height] of [[1.5, 660, 372], [1, 440, 248], [1.25, 550, 310]]) {
+    window.devicePixelRatio = dpi;
+    resize(440, 248);
+    await new Promise(resolve => window.requestAnimationFrame(resolve));
+    const layout = messages.findLast(m => m.type === "tileRects");
+    assert.deepEqual([layout.viewportWidth, layout.viewportHeight], [width, height]);
+    assert.deepEqual([layout.rects[0].width, layout.rects[0].height], [width, height]);
+  }
+  close();
+}
+
+async function demoZoom() {
+  const { window, $, key, mouse, resize, close } = mount(false);
+  const tick = () => new Promise(resolve => window.requestAnimationFrame(resolve));
+  const canvas = $(".tile .demo-feed");
+  mouse(".tile", "pointermove", { clientX: 500, clientY: 300 });
+  key("Alt"); await tick();
+  assert.match(canvas.style.transform, /scale\(2\.5\)/);
+  window.dispatchEvent(new window.KeyboardEvent("keyup", { key: "Alt" })); await tick();
+  assert.equal(canvas.style.transform, "");
+  // A 9.6:1 UV span should keep its letterbox, including during wheel and drag.
+  for (const [width, height, axis] of [[100, 540, 1], [1920, 100, 0]]) {
+    resize(width, height);
+    for (let step = 1; step <= 4; step++) {
+      mouse(".tile", "wheel", { clientX: 0, clientY: 0, deltaY: -1, altKey: true });
+      await tick();
+      const [, x, y, zoom] = canvas.style.transform.match(/^translate\(([^%]+)%, ([^%]+)%\) scale\(([^)]+)\)$/);
+      assert.equal(Number(zoom), 1 + step / 4);
+      assert.equal(Number([x, y][axis]), 0);
+      assert.ok(Number([x, y][1 - axis]) > 0);
+    }
+    mouse(".tile", "pointerdown");
+    mouse(".tile", "pointermove", { clientX: -width, clientY: -height });
+    mouse(".tile", "pointerup"); await tick();
+    assert.equal(canvas.style.transform, axis === 1
+      ? "translate(-50%, 0%) scale(2)" : "translate(0%, -50%) scale(2)");
+    key("R"); await tick();
+  }
+  $("#dockView").click();
+  $('[data-hotkey="pipHotkeyVk"]').click(); key("F8");
+  $('[data-hotkey="shareHotkeyVk"]').click(); key("s");
+  const label = () => $("#dockShare .share-label").textContent;
+  const before = label();
+  for (const modifier of ["ctrlKey", "altKey", "shiftKey", "metaKey"]) {
+    key("s", { [modifier]: true });
+    key("F8", { [modifier]: true });
+    key("s", { repeat: true });
+    key("F8", { repeat: true });
+    assert.equal(label(), before);
+    assert.ok(!$("#appShell").classList.contains("pip-mode"));
+  }
+  key("s"); assert.notEqual(label(), before);
+  key("F10"); assert.ok(!$("#appShell").classList.contains("pip-mode"));
+  key("F8"); assert.ok($("#appShell").classList.contains("pip-mode"));
+  key("F8"); assert.ok(!$("#appShell").classList.contains("pip-mode"));
+  close();
+}
+
 demo();
 controlsAndTelemetry();
 timedControls();
-native().then(() => console.log("Viewer scenarios and native IPC checks passed"));
+native().then(spectatorControls).then(pipDpi).then(demoZoom).then(() => console.log("Viewer scenarios and native IPC checks passed"));

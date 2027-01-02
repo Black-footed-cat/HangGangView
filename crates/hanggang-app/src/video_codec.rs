@@ -991,6 +991,11 @@ impl VideoDecoder {
         })
     }
 
+    pub fn is_hardware(&self) -> bool {
+        // Transform::activate retains the manager only if the MFT accepted it.
+        self.transform.manager.is_some()
+    }
+
     pub fn has_gap(&self, packet: &VideoFramePacket) -> bool {
         !packet.is_keyframe() && self.next_seq.is_some_and(|seq| seq != packet.seq)
     }

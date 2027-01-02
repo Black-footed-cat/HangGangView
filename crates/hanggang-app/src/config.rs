@@ -29,6 +29,9 @@ pub enum VideoFit {
     Cover,
 }
 
+fn default_share_vk() -> u16 { 0x78 }
+fn default_pip_vk() -> u16 { 0x79 }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -37,6 +40,16 @@ pub struct Config {
     pub share_game_audio: bool,
     pub self_preview: bool,
     pub pip_opacity: u8,
+    #[serde(default)]
+    pub pip_x: Option<i32>,
+    #[serde(default)]
+    pub pip_y: Option<i32>,
+    #[serde(default)]
+    pub focus_audio: bool,
+    #[serde(default = "default_share_vk")]
+    pub share_hotkey_vk: u16,
+    #[serde(default = "default_pip_vk")]
+    pub pip_hotkey_vk: u16,
     pub view_layout: String,
     pub split_direction: String,
     pub video_fit: VideoFit,
@@ -64,6 +77,11 @@ impl Default for Config {
             share_game_audio: true,
             self_preview: true,
             pip_opacity: 95,
+            pip_x: None,
+            pip_y: None,
+            focus_audio: false,
+            share_hotkey_vk: default_share_vk(),
+            pip_hotkey_vk: default_pip_vk(),
             view_layout: "auto".into(),
             split_direction: "auto".into(),
             video_fit: VideoFit::Contain,
@@ -131,8 +149,16 @@ impl Config {
         config.window_height = config.window_height.clamp(440, 16384);
         config.pip_opacity = config.pip_opacity.clamp(45, 100);
         config.normalize_view();
+        config.set_hotkeys(config.share_hotkey_vk, config.pip_hotkey_vk);
         config.nickname = config.nickname.chars().take(24).collect();
         config
+    }
+
+    pub fn set_hotkeys(&mut self, share: u16, pip: u16) {
+        // Function keys, alphanumerics and numpad keys. Never capture modifiers or mouse buttons.
+        let allowed = |vk| if matches!(vk, 0x30..=0x39 | 0x41..=0x5a | 0x60..=0x87) { vk } else { 0 };
+        self.share_hotkey_vk = allowed(share);
+        self.pip_hotkey_vk = if pip == share { 0 } else { allowed(pip) };
     }
 
     pub fn normalize_view(&mut self) {
@@ -265,6 +291,13 @@ mod tests {
         let mut cfg: Config = serde_json::from_str(r#"{"split_ratio":0,"spotlight_ratio":1}"#).unwrap();
         cfg.normalize_view();
         assert!(cfg.dock_auto_hide);
+        assert!(!cfg.focus_audio);
+        assert_eq!((cfg.pip_x, cfg.pip_y), (None, None));
+        assert_eq!((cfg.share_hotkey_vk, cfg.pip_hotkey_vk), (0x78, 0x79));
+        cfg.set_hotkeys(0, 0x78);
+        assert_eq!((cfg.share_hotkey_vk, cfg.pip_hotkey_vk), (0, 0x78));
+        cfg.set_hotkeys(0x71, 0x71);
+        assert_eq!((cfg.share_hotkey_vk, cfg.pip_hotkey_vk), (0x71, 0));
         assert_eq!(cfg.video_fit, VideoFit::Contain);
         assert_eq!(cfg.view_layout, "auto");
         assert_eq!((cfg.split_ratio, cfg.spotlight_ratio), (0.35, 0.82));

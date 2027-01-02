@@ -24,7 +24,7 @@ use windows::{
         },
         System::{
             Threading::{
-                OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+                GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
                 PROCESS_QUERY_LIMITED_INFORMATION,
             },
             WinRT::{
@@ -102,7 +102,7 @@ pub fn enumerate_windows(exclude_hwnd: isize) -> Vec<CaptureTarget> {
         let title = String::from_utf16_lossy(&title[..len as usize]).trim().to_owned();
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || title.is_empty() {
+        if pid == 0 || pid == GetCurrentProcessId() || title.is_empty() {
             return BOOL(1);
         }
         let exe_name = exe_name(pid).unwrap_or_default();

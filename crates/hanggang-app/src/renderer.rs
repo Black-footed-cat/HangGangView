@@ -1,6 +1,6 @@
 //! DirectComposition + D3D11 zero-copy NV12 video renderer.
 //! Renders rounded hardware-decoded video tiles onto a composition swapchain
-//! sitting directly underneath the transparent WebView2 UI child HWND.
+//! in the video window beneath the owned transparent WebView2 overlay.
 use std::{
     collections::{hash_map::Entry, HashMap},
     mem::size_of_val,
@@ -50,7 +50,7 @@ float4 tilePS(Vertex v): SV_Target {
     float radius = min(tileSizeRadius.z, min(size.x, size.y) * 0.5);
     float2 q = (abs(v.uv - 0.5) - 0.5) * size + radius;
     float d = length(max(q, 0)) + min(max(q.x, q.y), 0) - radius;
-    float3 bg = float3(7.0/255.0, 8.0/255.0, 10.0/255.0);
+    float3 bg = float3(14.0/255.0, 16.0/255.0, 21.0/255.0);
     return float4(lerp(bg, saturate(rgb), 1 - smoothstep(-0.5, 0.5, d)), 1);
 }
 "#;
@@ -253,10 +253,9 @@ impl D3dRenderer {
             let dxgi_device: IDXGIDevice = device.cast()?;
             let factory: IDXGIFactory2 = dxgi_device.GetAdapter()?.GetParent()?;
             let chain = factory.CreateSwapChainForComposition(&device, &desc, None)?;
-            // Place the D3D11 video visual below child HWNDs (topmost = false) so the
-            // transparent WebView2 child HWND composites cleanly on top.
+            // This HWND hosts only video. The UI has its own window above it.
             let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
-            let dcomp_target = dcomp.CreateTargetForHwnd(hwnd, false)?;
+            let dcomp_target = dcomp.CreateTargetForHwnd(hwnd, true)?;
             let dcomp_visual = dcomp.CreateVisual()?;
             dcomp_visual.SetContent(&chain)?;
             dcomp_target.SetRoot(&dcomp_visual)?;
@@ -381,7 +380,7 @@ impl D3dRenderer {
             ctx.OMSetRenderTargets(Some(std::slice::from_ref(&self.target)), None);
             ctx.ClearRenderTargetView(
                 self.target.as_ref().context("backbuffer")?,
-                &[7.0 / 255.0, 8.0 / 255.0, 10.0 / 255.0, 1.0],
+                &[14.0 / 255.0, 16.0 / 255.0, 21.0 / 255.0, 1.0],
             );
             ctx.OMSetBlendState(&self.blend, None, u32::MAX);
             ctx.RSSetState(&self.raster);

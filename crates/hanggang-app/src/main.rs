@@ -11,6 +11,7 @@ mod worker;
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
+    mem::size_of,
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -31,8 +32,14 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use windows::Win32::{
-    Foundation::{GlobalFree, HANDLE, HWND},
-    Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
+    Foundation::{GlobalFree, BOOL, HANDLE, HWND, RECT},
+    Graphics::{
+        Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
+        Dwm::{
+            DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
+        },
+    },
     System::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
         DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
@@ -40,7 +47,10 @@ use windows::Win32::{
     },
     UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F10, VK_F9},
-        WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK},
+        WindowsAndMessaging::{
+            GetWindowRect, MessageBoxW, SetWindowPos, MB_ICONERROR, MB_OK, SWP_NOACTIVATE,
+            SWP_NOOWNERZORDER, SWP_NOZORDER,
+        },
     },
 };
 use winit::{
@@ -48,6 +58,7 @@ use winit::{
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    platform::windows::WindowAttributesExtWindows,
     window::{ResizeDirection, Window, WindowAttributes, WindowId, WindowLevel},
 };
 use wry::{
@@ -111,7 +122,7 @@ fn copy_to_clipboard(hwnd: isize, text: &str) -> bool {
     };
     let mut utf16: Vec<u16> = text.encode_utf16().collect();
     utf16.push(0);
-    let bytes = utf16.len() * std::mem::size_of::<u16>();
+    let bytes = utf16.len() * size_of::<u16>();
     unsafe {
         let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
             return false;
@@ -151,6 +162,9 @@ impl CaptureWorker {
         target: CaptureTarget,
         preset: StreamPreset,
         tx: mpsc::Sender<NetCommand>,
+        preview_visible: Arc<AtomicBool>,
+        preview_wake_queued: Arc<AtomicBool>,
+        proxy: EventLoopProxy<AppWake>,
     ) -> Result<Self> {
         let keyframe = Arc::new(AtomicBool::new(true));
         let reduce_quality = Arc::new(AtomicBool::new(false));
@@ -162,6 +176,9 @@ impl CaptureWorker {
         let pump = CapturePump {
             reduce_quality: reduce_quality.clone(),
             preview_seq: preview_seq.clone(),
+            preview_visible,
+            preview_wake_queued,
+            proxy,
             preset_tx,
             keyframe: keyframe.clone(),
             encoding: encoding.clone(),
@@ -212,6 +229,9 @@ impl CaptureWorker {
 struct CapturePump {
     reduce_quality: Arc<AtomicBool>,
     preview_seq: Arc<AtomicU64>,
+    preview_visible: Arc<AtomicBool>,
+    preview_wake_queued: Arc<AtomicBool>,
+    proxy: EventLoopProxy<AppWake>,
     preset_tx: std::sync::mpsc::Sender<StreamPreset>,
     keyframe: Arc<AtomicBool>,
     encoding: Arc<AtomicBool>,
@@ -297,9 +317,15 @@ impl CapturePump {
                     let stamp = start.elapsed().as_micros() as u64;
                     let res = encoder.encode(&frame.texture, frame.width, frame.height, stamp);
                     if let Some(tex) = encoder.take_preview() {
-                        if let Ok(mut guard) = self.preview.try_lock() {
+                        if let Ok(mut guard) = self.preview.lock() {
                             *guard = Some(tex);
+                            drop(guard);
                             self.preview_seq.fetch_add(1, Ordering::Release);
+                            if self.preview_visible.load(Ordering::Acquire)
+                                && !self.preview_wake_queued.swap(true, Ordering::AcqRel)
+                            {
+                                let _ = self.proxy.send_event(AppWake::PreviewFrame);
+                            }
                         }
                     }
                     res
@@ -730,39 +756,114 @@ fn serve_asset(path: &str) -> Response<Cow<'static, [u8]>> {
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"")))
 }
 
+fn window_hwnd(window: &Window) -> Result<isize> {
+    let RawWindowHandle::Win32(handle) = window.window_handle()?.as_raw() else {
+        bail!("expected a Win32 window")
+    };
+    Ok(handle.hwnd.get())
+}
+
+fn configure_dwm_window(hwnd: isize, rounded: bool) {
+    let hwnd = HWND(hwnd as _);
+    let corners = if rounded { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+    // Older Windows versions may not support either visual preference.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            ptr::from_ref(&BOOL(1)).cast(),
+            size_of::<BOOL>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            ptr::from_ref(&corners).cast(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+    }
+}
+
+fn hwnd_rect(hwnd: isize) -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(HWND(hwnd as _), &mut rect).ok()? };
+    Some(rect)
+}
+
+fn sync_hwnd_rect(src: isize, dst: isize) -> Option<(u32, u32)> {
+    let src_rect = hwnd_rect(src)?;
+    let dst_rect = hwnd_rect(dst)?;
+    let width = src_rect.right - src_rect.left;
+    let height = src_rect.bottom - src_rect.top;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    // Compare live screen coordinates so the reciprocal move/resize event is a no-op.
+    if src_rect != dst_rect {
+        unsafe {
+            SetWindowPos(
+                HWND(dst as _),
+                HWND::default(),
+                src_rect.left,
+                src_rect.top,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            ).ok()?;
+        }
+    }
+    Some((width as u32, height as u32))
+}
+
 struct Desktop {
+    // Fields drop in order. Release each surface before its HWND and the overlay before its owner.
+    webview: WebView,
+    ui_window: Window,
     renderer: Option<D3dRenderer>,
+    video_window: Window,
+    video_hwnd: isize,
+    ui_hwnd: isize,
+    shown: bool,
+    show_deadline: Instant,
     was_maximized: bool,
     is_maximized: bool,
-    window: Window,
-    webview: WebView,
-    hwnd: isize,
     normal_bounds: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
 }
 
 impl Desktop {
     fn new(events: &ActiveEventLoop, config: &Config, proxy: EventLoopProxy<AppWake>) -> Result<Self> {
         let size = LogicalSize::new(config.window_width.max(660), config.window_height.max(440));
-        let attributes = WindowAttributes::default()
-            .with_title("HangGangView")
-            .with_decorations(false)
-            .with_theme(Some(winit::window::Theme::Dark))
-            .with_min_inner_size(LogicalSize::new(660, 440))
-            .with_inner_size(size);
-        let window = events.create_window(attributes)?;
-        let RawWindowHandle::Win32(handle) = window.window_handle()?.as_raw() else {
-            bail!("expected a Win32 window")
+        let attributes = || {
+            WindowAttributes::default()
+                .with_title("HangGangView")
+                .with_decorations(false)
+                .with_visible(false)
+                .with_theme(Some(winit::window::Theme::Dark))
+                .with_min_inner_size(LogicalSize::new(660, 440))
+                .with_inner_size(size)
+                .with_no_redirection_bitmap(true)
         };
-        let hwnd = handle.hwnd.get();
-        let phys = window.inner_size();
-        let renderer = D3dRenderer::new(hwnd, phys.width, phys.height)?;
+        let video_window = events.create_window(attributes())?;
+        let video_hwnd = window_hwnd(&video_window)?;
+        let is_maximized = video_window.is_maximized();
+        configure_dwm_window(video_hwnd, !is_maximized);
+        let phys = video_window.inner_size();
+        let mut renderer = D3dRenderer::new(video_hwnd, phys.width, phys.height)?;
+        if let Err(error) = renderer.render_video_tiles(&[], video_window.scale_factor() as f32) {
+            tracing::warn!(%error, "initial video clear failed");
+        }
+
+        let ui_window = events.create_window(
+            attributes()
+                .with_transparent(true)
+                .with_owner_window(video_hwnd)
+                .with_skip_taskbar(true),
+        )?;
+        let ui_hwnd = window_hwnd(&ui_window)?;
+        configure_dwm_window(ui_hwnd, !is_maximized);
+        let _ = sync_hwnd_rect(video_hwnd, ui_hwnd);
 
         let webview = WebViewBuilder::new()
             .with_transparent(true)
-            .with_bounds(WryRect {
-                position: WryPos::new(0, 0).into(),
-                size: WrySize::new(phys.width.max(1), phys.height.max(1)).into(),
-            })
             .with_custom_protocol("hgv".into(), |_id, req| serve_asset(req.uri().path()))
             .with_navigation_handler(|url| is_app_document(&url))
             .with_ipc_handler(move |req| {
@@ -771,12 +872,12 @@ impl Desktop {
                 }
             })
             .with_url("hgv://localhost/index.html")
-            .build_as_child(&window)
+            .build(&ui_window)
             .inspect_err(|error| {
                 tracing::error!(%error, "WebView2 initialization failed");
                 unsafe {
                     let _ = MessageBoxW(
-                        HWND(hwnd as _),
+                        HWND(video_hwnd as _),
                         windows::core::w!("화면을 열 수 없습니다. Microsoft Edge WebView2 Runtime을 설치하거나 복구한 뒤 다시 실행하세요."),
                         windows::core::w!("HangGangView"),
                         MB_OK | MB_ICONERROR,
@@ -784,16 +885,54 @@ impl Desktop {
                 }
             })?;
 
-        window.request_redraw();
         Ok(Self {
-            renderer: Some(renderer),
-            was_maximized: false,
-            is_maximized: window.is_maximized(),
-            window,
             webview,
-            hwnd,
+            ui_window,
+            renderer: Some(renderer),
+            video_window,
+            video_hwnd,
+            ui_hwnd,
+            shown: false,
+            show_deadline: Instant::now() + Duration::from_millis(1200),
+            was_maximized: false,
+            is_maximized,
             normal_bounds: None,
         })
+    }
+
+    fn reveal(&mut self) {
+        if self.shown {
+            return;
+        }
+        self.shown = true;
+        self.sync_ui_to_video();
+        self.video_window.set_visible(true);
+        self.ui_window.set_visible(true);
+        self.ui_window.focus_window();
+        self.video_window.request_redraw();
+    }
+
+    fn sync_ui_to_video(&self) {
+        if let Some((width, height)) = sync_hwnd_rect(self.video_hwnd, self.ui_hwnd) {
+            self.resize_webview(width, height);
+        }
+    }
+
+    fn sync_video_to_ui(&self) {
+        let _ = sync_hwnd_rect(self.ui_hwnd, self.video_hwnd);
+    }
+
+    fn resize_video(&mut self, size: PhysicalSize<u32>, config: &mut Config, pip: bool) -> Result<()> {
+        if !self.is_maximized && !pip {
+            let logical = size.to_logical::<u32>(self.video_window.scale_factor());
+            config.window_width = logical.width;
+            config.window_height = logical.height;
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.resize(size.width, size.height)?;
+        }
+        self.video_window.request_redraw();
+        Ok(())
     }
 
     fn resize_webview(&self, width: u32, height: u32) {
@@ -813,24 +952,32 @@ impl Desktop {
 
     fn set_pip(&mut self, enabled: bool) {
         if enabled {
-            self.was_maximized = self.window.is_maximized();
-            self.window.set_maximized(false);
-            self.normal_bounds = self.window.outer_position().ok()
-                .map(|pos| (pos, self.window.inner_size()));
-            self.window.set_min_inner_size(Some(LogicalSize::new(320, 180)));
-            let _ = self.window.request_inner_size(LogicalSize::new(440, 248));
-            self.window.set_window_level(WindowLevel::AlwaysOnTop);
+            self.was_maximized = self.video_window.is_maximized();
+            // Read the restored bounds so leaving PIP preserves the normal window size too.
+            self.video_window.set_maximized(false);
+            self.normal_bounds = self.video_window.outer_position().ok()
+                .map(|pos| (pos, self.video_window.inner_size()));
+            let min = Some(LogicalSize::new(320, 180));
+            self.video_window.set_min_inner_size(min);
+            self.ui_window.set_min_inner_size(min);
+            let _ = self.video_window.request_inner_size(LogicalSize::new(440, 248));
+            self.video_window.set_window_level(WindowLevel::AlwaysOnTop);
+            self.ui_window.set_window_level(WindowLevel::AlwaysOnTop);
         } else {
-            self.window.set_window_level(WindowLevel::Normal);
-            self.window.set_min_inner_size(Some(LogicalSize::new(660, 440)));
+            self.ui_window.set_window_level(WindowLevel::Normal);
+            self.video_window.set_window_level(WindowLevel::Normal);
+            let min = Some(LogicalSize::new(660, 440));
+            self.video_window.set_min_inner_size(min);
+            self.ui_window.set_min_inner_size(min);
             if let Some((pos, size)) = self.normal_bounds.take() {
-                let _ = self.window.request_inner_size(size);
-                self.window.set_outer_position(pos);
+                let _ = self.video_window.request_inner_size(size);
+                self.video_window.set_outer_position(pos);
             }
             if std::mem::take(&mut self.was_maximized) {
-                self.window.set_maximized(true);
+                self.video_window.set_maximized(true);
             }
         }
+        self.sync_ui_to_video();
     }
 }
 
@@ -869,6 +1016,7 @@ enum AppWake {
         thumbs: HashMap<isize, String>,
     },
     Network,
+    PreviewFrame,
     Ipc(String),
 }
 
@@ -941,6 +1089,8 @@ struct App {
     tx: mpsc::Sender<NetCommand>,
     inbox: NetworkInbox,
     proxy: EventLoopProxy<AppWake>,
+    preview_visible: Arc<AtomicBool>,
+    preview_wake_queued: Arc<AtomicBool>,
     controls: VecDeque<NetCommand>,
     receivers: usize,
     capture: Option<CaptureWorker>,
@@ -992,6 +1142,8 @@ impl App {
             tx,
             inbox,
             proxy,
+            preview_visible: Arc::new(AtomicBool::new(false)),
+            preview_wake_queued: Arc::new(AtomicBool::new(false)),
             controls: VecDeque::new(),
             receivers: 0,
             capture: None,
@@ -1022,7 +1174,7 @@ impl App {
     fn redraw_video(&self) {
         if let Some(desktop) = &self.desktop {
             if !self.minimized {
-                desktop.window.request_redraw();
+                desktop.video_window.request_redraw();
             }
         }
     }
@@ -1085,9 +1237,18 @@ impl App {
         });
     }
 
+    fn sync_preview_visibility(&self) {
+        let visible = !self.minimized
+            && self.live
+            && self.config.self_preview
+            && self.tile_rects.iter().any(|r| r.peer_id == "__self__");
+        self.preview_visible.store(visible, Ordering::Release);
+    }
+
     fn stop(&mut self) {
         self.start_after_select = false;
         self.live = false;
+        self.sync_preview_visibility();
         self.audio_failed = false;
         self.capture = None;
         self.audio = None;
@@ -1113,6 +1274,9 @@ impl App {
                 target.clone(),
                 self.config.preset,
                 self.tx.clone(),
+                self.preview_visible.clone(),
+                self.preview_wake_queued.clone(),
+                self.proxy.clone(),
             )?);
             self.last_bitrate_at = Instant::now();
         }
@@ -1127,6 +1291,7 @@ impl App {
     }
 
     fn share_changed(&mut self) {
+        self.sync_preview_visibility();
         if let Err(err) = self.sync_share() {
             self.stop();
             self.last_error = Some(err.to_string());
@@ -1181,7 +1346,7 @@ impl App {
 
     fn refresh_windows(&mut self, with_thumbs: bool) {
         let Some(d) = &self.desktop else { return };
-        self.windows = enumerate_windows(d.hwnd);
+        self.windows = enumerate_windows(d.video_hwnd);
         self.invalidate_thumbnails();
         self.mark_ui_dirty();
         if with_thumbs {
@@ -1233,6 +1398,7 @@ impl App {
         self.controls.clear();
         self.tile_rects.clear();
         self.live = false;
+        self.sync_preview_visibility();
         self.audio_failed = false;
         self.bitrate_mbps = 0.0;
         self.copied = false;
@@ -1276,6 +1442,7 @@ impl App {
             return;
         }
         self.minimized = minimized;
+        self.sync_preview_visibility();
         if minimized {
             if let Some(renderer) = self.desktop.as_mut().and_then(|d| d.renderer.as_mut()) {
                 renderer.release_tiles();
@@ -1370,7 +1537,7 @@ impl App {
 
     fn copy_invite(&mut self, duration: Duration) {
         if let RoomState::Active(room) = &self.room {
-            if self.desktop.as_ref().is_some_and(|d| copy_to_clipboard(d.hwnd, &room.ticket)) {
+            if self.desktop.as_ref().is_some_and(|d| copy_to_clipboard(d.ui_hwnd, &room.ticket)) {
                 self.copied = true;
                 self.copied_until = Some(Instant::now() + duration);
             } else {
@@ -1433,25 +1600,36 @@ impl App {
             WebAction::Ready => {
                 self.ui_ready = true;
                 self.mark_ui_dirty();
+                self.push_ui_state();
+                self.redraw_video();
+                if let Some(d) = &mut self.desktop {
+                    d.reveal();
+                }
             }
             WebAction::DragWindow => {
                 if let Some(d) = &self.desktop {
-                    let _ = d.window.drag_window();
+                    if d.is_maximized {
+                        d.video_window.set_maximized(false);
+                        d.sync_ui_to_video();
+                    }
+                    let _ = d.ui_window.drag_window();
                 }
             }
             WebAction::DragResize { dir } => {
                 if let (Some(d), Some(edge)) = (&self.desktop, parse_resize_dir(&dir)) {
-                    let _ = d.window.drag_resize_window(edge);
+                    if !d.is_maximized {
+                        let _ = d.ui_window.drag_resize_window(edge);
+                    }
                 }
             }
             WebAction::Minimize => {
                 if let Some(d) = &self.desktop {
-                    d.window.set_minimized(true);
+                    d.video_window.set_minimized(true);
                 }
             }
             WebAction::Maximize => {
                 if let Some(d) = &self.desktop {
-                    d.window.set_maximized(!d.window.is_maximized());
+                    d.video_window.set_maximized(!d.video_window.is_maximized());
                 }
             }
             WebAction::Close => events.exit(),
@@ -1561,6 +1739,7 @@ impl App {
                     self.tile_viewport = (viewport_width, viewport_height);
                 }
                 self.tile_rects = rects;
+                self.sync_preview_visibility();
                 self.redraw_video();
             }
             WebAction::DismissError => {
@@ -1652,7 +1831,7 @@ impl App {
             .collect();
         let patch = UiStatePatch {
             self_id,
-            is_maximized: desktop.window.is_maximized(),
+            is_maximized: desktop.is_maximized,
             select_source_request: self.select_source_request,
             mode,
             squad_name,
@@ -1894,8 +2073,7 @@ impl App {
         if self.minimized {
             return false;
         }
-        (self.config.self_preview
-            && !self.pip_mode
+        (self.preview_visible.load(Ordering::Acquire)
             && self.capture.as_ref().is_some_and(|worker| worker.encoding.load(Ordering::Relaxed)))
             || self.feeds.values().any(|feed| {
                 feed.last_packet
@@ -1936,7 +2114,7 @@ impl App {
                 feed.last_kf_request = Some(now);
             }
         }
-        if self.live && self.config.self_preview && !self.pip_mode {
+        if self.preview_visible.load(Ordering::Acquire) {
             changed |= self.capture.as_mut().is_some_and(CaptureWorker::preview_changed);
         }
         changed
@@ -1963,8 +2141,8 @@ impl App {
         }
         // Drop the old DirectComposition target before binding the same HWND again.
         desktop.renderer = None;
-        let size = desktop.window.inner_size();
-        match D3dRenderer::new(desktop.hwnd, size.width, size.height) {
+        let size = desktop.video_window.inner_size();
+        match D3dRenderer::new(desktop.video_hwnd, size.width, size.height) {
             Ok(renderer) => {
                 desktop.renderer = Some(renderer);
                 self.graphics_retry_at = None;
@@ -1991,8 +2169,8 @@ impl App {
         let Some(renderer) = &mut desktop.renderer else {
             return Ok(());
         };
-        let scale = desktop.window.scale_factor() as f32;
-        let self_tex = if self.live && self.config.self_preview && !self.pip_mode {
+        let scale = desktop.video_window.scale_factor() as f32;
+        let self_tex = if self.preview_visible.load(Ordering::Acquire) {
             self.capture.as_ref().and_then(CaptureWorker::preview_texture)
         } else {
             None
@@ -2044,7 +2222,7 @@ impl App {
                 self.mark_ui_dirty();
             }
             if let Some(d) = &self.desktop {
-                self.minimize(d.window.is_minimized().unwrap_or(false));
+                self.minimize(d.video_window.is_minimized().unwrap_or(false));
             }
             if self.graphics_retry_at.is_some_and(|deadline| now >= deadline) {
                 self.recover_graphics();
@@ -2087,6 +2265,14 @@ impl App {
             self.redraw_video();
         }
         let mut wake = self.next_tick;
+        if let Some(d) = &mut self.desktop {
+            if !d.shown && now >= d.show_deadline {
+                d.reveal();
+            }
+            if !d.shown {
+                wake = wake.min(d.show_deadline);
+            }
+        }
         if self.has_active_video_work(now) {
             wake = wake.min(now + VIDEO_INTERVAL);
         }
@@ -2101,6 +2287,9 @@ fn apply_gain(mixer: &SquadAudioMixer, peer: &RemotePeer) {
 impl ApplicationHandler<AppWake> for App {
     fn user_event(&mut self, events: &ActiveEventLoop, event: AppWake) {
         match event {
+            AppWake::PreviewFrame => {
+                self.preview_wake_queued.store(false, Ordering::Release);
+            }
             AppWake::Network => {
                 self.inbox.wake_queued.store(false, Ordering::Release);
                 for _ in 0..self.inbox.rx.len() {
@@ -2144,39 +2333,58 @@ impl ApplicationHandler<AppWake> for App {
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(d) = &mut self.desktop else { return };
-        if id != d.window.id() {
+        let video = id == d.video_window.id();
+        if !video && id != d.ui_window.id() {
             return;
         }
-        match event {
-            WindowEvent::CloseRequested => events.exit(),
-            WindowEvent::Resized(size) => {
-                let minimized = d.window.is_minimized().unwrap_or(false)
+        match (video, event) {
+            (_, WindowEvent::CloseRequested) => events.exit(),
+            (false, WindowEvent::Moved(_)) if !self.minimized => d.sync_video_to_ui(),
+            (false, WindowEvent::Resized(size)) => {
+                if d.ui_window.is_minimized().unwrap_or(false) {
+                    d.video_window.set_minimized(true);
+                    return;
+                }
+                if d.ui_window.is_maximized() {
+                    d.ui_window.set_maximized(false);
+                    d.video_window.set_maximized(true);
+                    return;
+                }
+                if self.minimized || size.width == 0 || size.height == 0 {
+                    return;
+                }
+                d.resize_webview(size.width, size.height);
+                d.sync_video_to_ui();
+                if let Err(err) = d.resize_video(size, &mut self.config, self.pip_mode) {
+                    self.graphics_error(events, err);
+                }
+            }
+            (true, WindowEvent::Moved(_)) if !self.minimized => d.sync_ui_to_video(),
+            (true, WindowEvent::Resized(size)) => {
+                let minimized = d.video_window.is_minimized().unwrap_or(false)
                     || size.width == 0
                     || size.height == 0;
                 if !minimized {
-                    d.resize_webview(size.width, size.height);
-                    let maximized = d.window.is_maximized();
+                    let maximized = d.video_window.is_maximized();
                     if d.is_maximized != maximized {
                         d.is_maximized = maximized;
                         self.ui_dirty = true;
+                        configure_dwm_window(d.video_hwnd, !maximized);
+                        configure_dwm_window(d.ui_hwnd, !maximized);
                     }
-                    if !maximized && !self.pip_mode {
-                        let logical = size.to_logical::<u32>(d.window.scale_factor());
-                        self.config.window_width = logical.width;
-                        self.config.window_height = logical.height;
-                    }
-                    d.window.request_redraw();
-                    if let Some(renderer) = &mut d.renderer {
-                        if let Err(err) = renderer.resize(size.width, size.height) {
-                            self.minimize(false);
-                            self.graphics_error(events, err);
-                            return;
-                        }
+                    d.sync_ui_to_video();
+                    if let Err(err) = d.resize_video(size, &mut self.config, self.pip_mode) {
+                        self.minimize(false);
+                        self.graphics_error(events, err);
+                        return;
                     }
                 }
                 self.minimize(minimized);
             }
-            WindowEvent::RedrawRequested if !self.minimized => {
+            (true, WindowEvent::Focused(true)) if d.shown && !self.minimized => {
+                d.ui_window.focus_window();
+            }
+            (true, WindowEvent::RedrawRequested) if !self.minimized => {
                 if let Err(err) = self.draw_video() {
                     self.graphics_error(events, err);
                 }

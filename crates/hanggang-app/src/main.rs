@@ -704,6 +704,7 @@ struct UiStatePatch {
     squad_name: String,
     nickname: String,
     error: String,
+    notice: String,
     live: bool,
     preset: StreamPreset,
     bitrate_mbps: String,
@@ -1238,6 +1239,7 @@ struct App {
     pending_squad_id: Option<String>,
     pending_room_secret: Option<[u8; 16]>,
     last_error: Option<String>,
+    notice: Option<(String, Instant)>,
     live: bool,
     audio_failed: bool,
     copied: bool,
@@ -1293,6 +1295,7 @@ impl App {
             pending_squad_id: None,
             pending_room_secret: None,
             last_error: config_error,
+            notice: None,
             live: false,
             audio_failed: false,
             copied: false,
@@ -1574,6 +1577,7 @@ impl App {
     }
 
     fn clear_session(&mut self) {
+        self.notice = None;
         self.start_after_select = false;
         self.pending_squad_id = None;
         self.pending_room_secret = None;
@@ -2103,6 +2107,7 @@ impl App {
             squad_name,
             nickname: self.config.nickname.clone(),
             error: self.last_error.clone().unwrap_or_default(),
+            notice: self.notice.as_ref().map(|(text, _)| text.clone()).unwrap_or_default(),
             live: self.live,
             preset: self.active_preset(),
             bitrate_mbps: format!("{:.1}", self.bitrate_mbps),
@@ -2146,6 +2151,21 @@ impl App {
             }
             NetEvent::RoomJoined { self_id, ticket, squad_name } => {
                 self.enter_room(self_id, ticket, squad_name, false);
+            }
+            NetEvent::HostMigrated { host_id: _, host_name, ticket, is_self } => {
+                if let RoomState::Active(room) = &mut self.room {
+                    room.ticket = ticket;
+                    room.is_host = is_self;
+                    self.copied = false;
+                    self.copied_until = None;
+                    let message = if is_self {
+                        "방장이 나가 내가 새 방장이 되었습니다 · 초대 코드가 갱신됨".into()
+                    } else {
+                        format!("방장이 나가 {host_name}님이 새 방장이 되었습니다")
+                    };
+                    self.notice = Some((message, Instant::now() + Duration::from_millis(4500)));
+                    self.mark_ui_dirty();
+                }
             }
             NetEvent::Reconnecting => {
                 // Keep per-peer preferences, but do not restart private capture automatically.
@@ -2528,6 +2548,10 @@ impl App {
                 self.recover_graphics();
             }
             self.workers();
+            if self.notice.as_ref().is_some_and(|(_, end)| now >= *end) {
+                self.notice = None;
+                self.mark_ui_dirty();
+            }
             if self.copied_until.is_some_and(|end| now >= end) {
                 self.copied_until = None;
                 self.copied = false;
@@ -3047,6 +3071,7 @@ mod tests {
             squad_name: "team".into(),
             nickname: "player".into(),
             error: String::new(),
+            notice: "방장 변경".into(),
             live: true,
             preset: StreamPreset::P720Fps30,
             bitrate_mbps: "2.5".into(),
@@ -3079,7 +3104,7 @@ mod tests {
         };
         assert_eq!(to_value(patch).unwrap(), json!({
             "selfId":"me", "isMaximized":true, "selectSourceRequest":7, "mode":"room",
-            "squadName":"team", "nickname":"player", "error":"", "live":true,
+            "squadName":"team", "nickname":"player", "error":"", "notice":"방장 변경", "live":true,
             "preset":"P720Fps30", "bitrateMbps":"2.5", "gameAudio":true,
             "selfPreview":false, "copied":false, "focusedPeerId":null, "pipMode":false,
             "pipOpacity":95, "selectedWindowId":42, "selectedWindowTitle":"game",

@@ -618,8 +618,8 @@
     background: var(--glass); font-size: 11px; font-weight: 500;
   }
 
-  /* Error banner & connecting state */
-  .error-banner {
+  /* Room notices and errors */
+  .error-banner, .notice-banner {
     position: absolute; top: 52px; left: 50%; transform: translateX(-50%); z-index: 40;
     max-width: min(460px, calc(100% - 32px));
     padding: 8px 14px; border-radius: 11px;
@@ -629,7 +629,12 @@
     display: none; align-items: center; gap: 10px; cursor: pointer;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
   }
-  .error-banner.show { display: inline-flex; }
+  .notice-banner {
+    width: max-content; border-radius: 999px; font-family: inherit;
+    background: var(--glass-heavy); border-color: var(--mint-border); color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+  .error-banner.show, .notice-banner.show { display: inline-flex; }
 
   /* Native frameless 8-edge resize handles */
   .resize-edge { position: fixed; z-index: 90; display: none; }
@@ -899,6 +904,9 @@
   <main class="workspace" id="workspace">
     <div class="ambient-glow" id="ambientGlow"></div>
     <div class="error-banner" id="errorBanner" title="클릭하여 닫기"></div>
+    <button type="button" class="notice-banner" id="noticeBanner" title="클릭하여 닫기" aria-live="polite">
+      <span class="dot mint" aria-hidden="true"></span><span id="noticeText"></span>
+    </button>
     <div id="stageRoot" style="display:flex;flex:1;min-height:0;width:100%;position:relative;z-index:1;"></div>
 
     <!-- Self-Preview Floating Mini Card -->
@@ -989,6 +997,7 @@
     selfId: "",
     isMaximized: false,
     error: "",
+    notice: "",
     squadName: "",
     nickname: "",
     savedSquads: [],
@@ -2168,10 +2177,14 @@
     }
   }
 
-  function renderError() {
+  let dismissedNotice = "";
+  function renderBanners() {
     const banner = byId("errorBanner");
     setText(banner, state.error);
     banner.classList.toggle("show", Boolean(state.error));
+    if (state.notice !== dismissedNotice) dismissedNotice = "";
+    setText(byId("noticeText"), state.notice);
+    byId("noticeBanner").classList.toggle("show", !state.error && state.notice !== dismissedNotice);
   }
 
   function render() {
@@ -2217,7 +2230,7 @@
     }
     if (drag && !drag.gutter.isConnected) drag = null;
     renderTitlebar();
-    renderError();
+    renderBanners();
     setDockMode(state.dockMode);
     renderPip(screens, target);
     scheduleReportTileRects();
@@ -2256,8 +2269,9 @@
     render();
   }
 
-  // Native window chrome controls, drag, resize & error dismiss
-  document.getElementById("errorBanner").onclick = () => { state.error = ""; renderError(); postAction("dismissError"); };
+  // Native window chrome controls, drag, resize & banner dismissal
+  byId("noticeBanner").onclick = () => { dismissedNotice = state.notice; renderBanners(); };
+  document.getElementById("errorBanner").onclick = () => { state.error = ""; renderBanners(); postAction("dismissError"); };
   document.querySelectorAll(".win-btn").forEach(btn => {
     btn.onclick = () => postAction(btn.dataset.action);
   });

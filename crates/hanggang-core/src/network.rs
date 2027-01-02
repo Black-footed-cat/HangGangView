@@ -11,7 +11,7 @@ use iroh::endpoint::{presets, Connection, ConnectionError, Incoming, RecvStream,
 use iroh::{Endpoint, EndpointAddr};
 use rand::RngCore;
 use tokio::sync::{mpsc, watch, Notify};
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::task::{AbortHandle, Id as TaskId, JoinSet};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 use tracing::{debug, warn};
 
@@ -21,6 +21,8 @@ use crate::protocol::{
     VideoFramePacket, MAX_VIDEO_PAYLOAD, VIDEO_HEADER_SIZE,
 };
 
+const HOST_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+const MEMBERSHIP_GRACE: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const FRAME_TIMEOUT: Duration = Duration::from_millis(500);
 const KEYFRAME_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -58,6 +60,12 @@ pub enum NetCommand {
 pub enum NetEvent {
     RoomHosted { self_id: PeerId, ticket: String, squad_name: String },
     RoomJoined { self_id: PeerId, ticket: String, squad_name: String },
+    HostMigrated {
+        host_id: PeerId,
+        host_name: String,
+        ticket: String,
+        is_self: bool,
+    },
     Reconnecting,
     RoomError(String),
     PeerConnected { peer_id: PeerId, name: String },
@@ -82,6 +90,10 @@ pub enum NetEvent {
 type Events = mpsc::Sender<NetEvent>;
 type Commands = mpsc::Receiver<NetCommand>;
 type Directory = Vec<PeerDirectoryEntry>;
+
+fn elect_host<'a>(self_id: &'a PeerId, others: impl IntoIterator<Item = &'a PeerId>) -> PeerId {
+    others.into_iter().fold(self_id, std::cmp::min).clone()
+}
 
 /// Call inside a Tokio runtime. Use `try_send` for real-time media.
 pub fn spawn_network() -> (mpsc::Sender<NetCommand>, mpsc::Receiver<NetEvent>) {
@@ -169,7 +181,7 @@ async fn session(
     let mut delays = [1, 2, 4].into_iter();
     let mut delay = None;
     loop {
-        let result = session_once(launch.clone(), commands, events, &mut delay).await;
+        let result = session_once(&mut launch, commands, events, &mut delay).await;
         let error = match result {
             Ok(next) => return Ok(next),
             Err(error) => error,
@@ -190,12 +202,13 @@ async fn session(
 }
 
 async fn session_once(
-    launch: RoomLaunch,
+    launch: &mut RoomLaunch,
     commands: &mut Commands,
     events: &Events,
     retry: &mut Option<Duration>,
 ) -> Result<Option<NetCommand>> {
     let delay = *retry;
+    let attempt = launch.clone();
     // LeaveRoom or a new launch cancels both the backoff and the handshake.
     let setup = async {
         let limit = if let Some(delay) = delay {
@@ -204,7 +217,7 @@ async fn session_once(
         } else {
             Duration::from_secs(45)
         };
-        timeout(limit, Room::open(launch, events.clone())).await
+        timeout(limit, Room::open(attempt, events.clone())).await
     };
     tokio::pin!(setup);
     let mut meta = None;
@@ -225,6 +238,10 @@ async fn session_once(
         room.meta = Some(meta);
     }
     let result = room.run(commands).await;
+    // Reuse the guest identity, but retry the latest host after a later 1:1 loss.
+    if let (RoomLaunch::Join { ticket, .. }, Some(current)) = (launch, room.current_ticket.take()) {
+        *ticket = current;
+    }
     let had_receivers = room.peers.values().any(|peer| !peer.paused);
     if result.is_ok() {
         room.close_intentionally();
@@ -273,6 +290,18 @@ struct Handshake {
     link: Link,
     entry: PeerDirectoryEntry,
     inbound: bool,
+    welcome_peers: Directory,
+}
+
+async fn dial_peer(
+    endpoint: Endpoint,
+    entry: PeerDirectoryEntry,
+    hello: ControlMessage,
+    limit: Duration,
+) -> Result<Option<Handshake>> {
+    let dial = Link::dial(&endpoint, entry.addr.clone(), &hello);
+    let (link, welcome_peers, ..) = timeout(limit, dial).await??;
+    Ok(Some(Handshake { link, entry, inbound: false, welcome_peers }))
 }
 
 async fn accept_peer(
@@ -302,7 +331,7 @@ async fn accept_peer(
     } else {
         PeerDirectoryEntry { id, name: peer_name, addr }
     };
-    Ok(Some(Handshake { link, entry, inbound: true }))
+    Ok(Some(Handshake { link, entry, inbound: true, welcome_peers: Vec::new() }))
 }
 
 // Track each recipient independently. Once a reference is lost, sending more
@@ -418,6 +447,10 @@ struct Room {
     endpoint: Endpoint,
     self_id: PeerId,
     host_id: PeerId,
+    host_probe: Option<TaskId>,
+    resync_membership_at: Option<Instant>,
+    pending_departures: HashMap<PeerId, Instant>,
+    current_ticket: Option<String>,
     nickname: String,
     squad_name: String,
     secret: [u8; 16],
@@ -464,9 +497,8 @@ impl Room {
         }
         let endpoint = builder.bind().await?;
         let _ = timeout(Duration::from_millis(1800), endpoint.online()).await;
-        let self_id = PeerId(endpoint.id().to_string());
         let is_join = invitation.is_some();
-        let mut ticket = match invitation {
+        let ticket = match invitation {
             Some(ticket) => ticket,
             None => {
                 let room_secret = match fixed_room_secret {
@@ -490,6 +522,17 @@ impl Room {
                 }
             }
         };
+        Self::open_with_ticket(endpoint, nickname, ticket, is_join, events).await
+    }
+
+    async fn open_with_ticket(
+        endpoint: Endpoint,
+        nickname: String,
+        mut ticket: RoomTicket,
+        is_join: bool,
+        events: Events,
+    ) -> Result<Self> {
+        let self_id = PeerId(endpoint.id().to_string());
         let squad_name = if ticket.squad_name.trim().is_empty() {
             format!("{}의 스쿼드", ticket.host_name)
         } else {
@@ -501,6 +544,10 @@ impl Room {
             endpoint,
             self_id: self_id.clone(),
             host_id,
+            host_probe: None,
+            resync_membership_at: None,
+            pending_departures: HashMap::new(),
+            current_ticket: None,
             nickname,
             squad_name: squad_name.clone(),
             secret: ticket.room_secret,
@@ -570,10 +617,11 @@ impl Room {
                 && entry.id != self.host_id,
             "invalid peer directory entry"
         );
-        ensure!(
-            !self.directory.borrow().iter().any(|p| p.id == entry.id),
-            "duplicate peer directory entry"
-        );
+        if self.peers.contains_key(&entry.id)
+            || self.directory.borrow().iter().any(|p| p.id == entry.id)
+        {
+            return Ok(());
+        }
         ensure!(self.directory.borrow().len() < MAX_ROOM_PEERS - 2, "room directory full");
         self.directory.send_modify(|peers| peers.push(entry));
         self.dial_missing();
@@ -581,22 +629,15 @@ impl Room {
     }
 
     fn dial_missing(&mut self) {
-        for entry in self.directory.borrow().iter() {
-            if self.self_id >= entry.id || self.peers.contains_key(&entry.id)
-                || self.dialing.contains_key(&entry.id)
-            {
+        let directory = self.directory.borrow();
+        for entry in directory.iter().filter(|entry| self.self_id < entry.id) {
+            if self.peers.contains_key(&entry.id) || self.dialing.contains_key(&entry.id) {
                 continue;
             }
-            let endpoint = self.endpoint.clone();
-            let hello = self.hello();
-            let id = entry.id.clone();
-            let entry = entry.clone();
-            let task = self.tasks.spawn(async move {
-                let dial = Link::dial(&endpoint, entry.addr.clone(), &hello);
-                let (link, ..) = timeout(HANDSHAKE_TIMEOUT, dial).await??;
-                Ok(Some(Handshake { link, entry, inbound: false }))
-            });
-            self.dialing.insert(id, task);
+            let task = self.tasks.spawn(dial_peer(
+                self.endpoint.clone(), entry.clone(), self.hello(), HANDSHAKE_TIMEOUT,
+            ));
+            self.dialing.insert(entry.id.clone(), task);
         }
     }
 
@@ -626,8 +667,13 @@ impl Room {
                         Err(error) => return Err(error.into()),
                     };
                     self.dialing.retain(|_, task| task.id() != task_id);
+                    let probing = self.host_probe == Some(task_id);
+                    if probing {
+                        self.host_probe = None;
+                    }
                     match outcome {
                         Ok(Some(handshake)) => self.admit(handshake).await?,
+                        Ok(None) | Err(_) if probing => self.migrate_host(false).await?,
                         Ok(None) => {}
                         Err(error) => debug!(%error, "peer handshake failed"),
                     }
@@ -635,6 +681,9 @@ impl Room {
                 Some(update) = self.inbox.recv() => self.update(update).await?,
                 _ = tick.tick() => {
                     self.dial_missing();
+                    if self.is_host() {
+                        self.maintain_membership(Instant::now());
+                    }
                     let sent_ms = self.started.elapsed().as_millis() as u64;
                     self.broadcast(&ControlMessage::Ping { nonce: sent_ms, sent_ms });
                 }
@@ -643,8 +692,11 @@ impl Room {
     }
 
     async fn admit(&mut self, handshake: Handshake) -> Result<()> {
-        let Handshake { link, entry, inbound } = handshake;
-        if !self.is_host() && !self.directory.borrow().iter().any(|p| p.id == entry.id) {
+        let Handshake { link, entry, inbound, welcome_peers } = handshake;
+        let joining_host = !inbound && entry.id == self.host_id;
+        if !self.is_host() && !joining_host
+            && !self.directory.borrow().iter().any(|p| p.id == entry.id)
+        {
             return Ok(());
         }
         // A guest can reconnect with the same authenticated identity before
@@ -674,9 +726,27 @@ impl Room {
             }
         });
         if self.is_host() {
+            self.pending_departures.remove(&entry.id);
+            // Free a directory slot before announcing a different replacement.
+            if self.peers.len() + self.pending_departures.len() >= MAX_ROOM_PEERS - 1 {
+                if let Some((id, _)) = self.pending_departures.iter().min_by_key(|(_, at)| **at) {
+                    self.announce_departure(id.clone());
+                }
+            }
             self.broadcast(&ControlMessage::PeerJoined(entry.clone()));
         }
-        self.attach(link, entry, welcome).await
+        let id = entry.id.clone();
+        self.attach(link, entry, welcome).await?;
+        if joining_host {
+            self.prune_directory(|id| welcome_peers.iter().any(|p| p.id == *id));
+            for peer in welcome_peers {
+                self.learn(peer)?;
+            }
+        } else if self.is_host() && !inbound {
+            // An outbound mesh handshake started before promotion has no host Welcome.
+            self.announce_others(&id);
+        }
+        Ok(())
     }
 
     async fn attach(
@@ -730,6 +800,82 @@ impl Room {
         Ok(())
     }
 
+    fn prune_directory(&mut self, keep: impl Fn(&PeerId) -> bool) {
+        self.directory.send_modify(|peers| peers.retain(|p| keep(&p.id)));
+        self.dialing.retain(|id, task| {
+            if keep(id) {
+                return true;
+            }
+            task.abort();
+            false
+        });
+    }
+
+    fn announce_departure(&mut self, peer_id: PeerId) {
+        self.pending_departures.remove(&peer_id);
+        self.broadcast(&ControlMessage::PeerLeft { peer_id });
+    }
+
+    fn maintain_membership(&mut self, now: Instant) {
+        while let Some((id, _)) = self.pending_departures.iter().find(|(_, at)| **at <= now) {
+            self.announce_departure(id.clone());
+        }
+        if self.resync_membership_at.is_some_and(|at| now >= at) {
+            self.resync_membership_at = None;
+            self.announce_membership();
+        }
+    }
+
+    fn announce_membership(&self) {
+        for id in self.peers.keys() {
+            self.announce_others(id);
+        }
+    }
+
+    fn announce_others(&self, recipient: &PeerId) {
+        let peer = &self.peers[recipient];
+        for other in self.peers.values().filter(|p| &p.entry.id != recipient) {
+            // These are redundant mesh hints. Never close a live link over a full queue.
+            if peer.control.try_send(ControlMessage::PeerJoined(other.entry.clone())).is_err() {
+                debug!(?recipient, "skipped mesh re-announcement on busy link");
+            }
+        }
+    }
+
+    async fn migrate_host(&mut self, intentional: bool) -> Result<()> {
+        if self.peers.is_empty() {
+            ensure!(!intentional, "방장이 방을 닫았습니다");
+            return Err(SessionError::HostLost.into());
+        }
+        let new_host = elect_host(&self.self_id, self.peers.keys());
+        self.host_id = new_host.clone();
+        let (host_name, host_addr) = if self.is_host() {
+            self.prune_directory(|_| false);
+            self.announce_membership();
+            self.resync_membership_at = Some(Instant::now() + MEMBERSHIP_GRACE);
+            (self.nickname.clone(), self.endpoint.addr())
+        } else {
+            let connected: Vec<_> = self.peers.keys().cloned().collect();
+            self.prune_directory(|id| id != &new_host && connected.contains(id));
+            let entry = &self.peers[&new_host].entry;
+            (entry.name.clone(), entry.addr.clone())
+        };
+        let ticket = RoomTicket {
+            host: host_addr,
+            room_secret: self.secret,
+            host_name: host_name.clone(),
+            squad_name: self.squad_name.clone(),
+        }.encode()?;
+        self.current_ticket = Some(ticket.clone());
+        self.events.send(NetEvent::HostMigrated {
+            host_id: new_host,
+            host_name,
+            ticket,
+            is_self: self.is_host(),
+        }).await?;
+        Ok(())
+    }
+
     async fn remove(&mut self, peer_id: PeerId) -> Result<()> {
         let Some(peer) = self.peers.remove(&peer_id) else { return Ok(()) };
         let intentional = matches!(
@@ -738,16 +884,30 @@ impl Room {
                 if close.error_code == VarInt::from(CLOSE_INTENTIONAL)
         );
         debug!(?peer_id, dropped = peer.delivery.dropped, "peer video queue closed");
+        let host_left = peer_id == self.host_id;
+        let probe = (host_left && !intentional && !self.peers.is_empty())
+            .then(|| peer.entry.clone());
         drop(peer);
         if self.is_host() {
-            self.broadcast(&ControlMessage::PeerLeft { peer_id: peer_id.clone() });
+            if intentional {
+                self.announce_departure(peer_id.clone());
+            } else {
+                // A transient host link failure must not tear down this guest's mesh links.
+                self.pending_departures.insert(peer_id.clone(), Instant::now() + MEMBERSHIP_GRACE);
+            }
         }
-        let host_left = peer_id == self.host_id;
+        if host_left {
+            self.prune_directory(|id| id != &peer_id);
+        }
         self.events.send(NetEvent::PeerDisconnected { peer_id }).await?;
         self.receivers_changed().await?;
-        if host_left {
-            ensure!(!intentional, "방장이 방을 닫았습니다");
-            return Err(SessionError::HostLost.into());
+        if let Some(entry) = probe {
+            let task = self.tasks.spawn(dial_peer(
+                self.endpoint.clone(), entry, self.hello(), HOST_PROBE_TIMEOUT,
+            ));
+            self.host_probe = Some(task.id());
+        } else if host_left {
+            self.migrate_host(intentional).await?;
         }
         Ok(())
     }
@@ -767,10 +927,7 @@ impl Room {
         match message {
             ControlMessage::PeerJoined(entry) if id == self.host_id => self.learn(entry)?,
             ControlMessage::PeerLeft { peer_id } if id == self.host_id && peer_id != id => {
-                self.directory.send_modify(|peers| peers.retain(|p| p.id != peer_id));
-                if let Some(task) = self.dialing.remove(&peer_id) {
-                    task.abort();
-                }
+                self.prune_directory(|id| id != &peer_id);
                 self.remove(peer_id).await?;
             }
             ControlMessage::StreamMeta { video_live, audio_live, width, height, fps } => {
@@ -964,6 +1121,305 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_survivor_elects_the_same_host_in_every_order() {
+        let [a, b, c] = ["10", "2", "30"].map(|id| PeerId(id.into()));
+        for [me, x, y] in [
+            [&a, &b, &c], [&a, &c, &b], [&b, &a, &c],
+            [&b, &c, &a], [&c, &a, &b], [&c, &b, &a],
+        ] {
+            assert_eq!(elect_host(me, [x, y]), a);
+        }
+        assert_eq!(elect_host(&b, []), b);
+        assert_eq!(elect_host(&c, [&a, &a, &b]), a);
+    }
+
+    // Loopback only: exercise real QUIC links without relying on discovery or relays.
+    async fn local_room(
+        seed: u8,
+        invite: Option<RoomTicket>,
+    ) -> Result<(Room, mpsc::Receiver<NetEvent>)> {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(iroh::SecretKey::from_bytes(&[seed; 32]))
+            .alpns(vec![ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")?
+            .bind().await?;
+        let (events, rx) = mpsc::channel(64);
+        let nickname = format!("peer-{seed}");
+        let joining = invite.is_some();
+        let ticket = invite.unwrap_or_else(|| RoomTicket {
+            host: endpoint.addr(),
+            host_name: nickname.clone(),
+            room_secret: [42; 16],
+            squad_name: "team".into(),
+        });
+        let room = Room::open_with_ticket(endpoint, nickname, ticket, joining, events).await?;
+        Ok((room, rx))
+    }
+
+    async fn drive<T>(room: &mut Room, until: impl std::future::Future<Output = T>) -> T {
+        let (_tx, mut commands) = mpsc::channel(1);
+        tokio::select! {
+            result = room.run(&mut commands) => panic!("room ended: {result:?}"),
+            result = timeout(HANDSHAKE_TIMEOUT, until) => result.expect("room timed out"),
+        }
+    }
+
+    fn invitation(rx: &mut mpsc::Receiver<NetEvent>) -> RoomTicket {
+        let Ok(NetEvent::RoomHosted { ticket, .. }) = rx.try_recv() else {
+            panic!("missing host ticket");
+        };
+        RoomTicket::decode(&ticket).unwrap()
+    }
+
+    async fn connected(rx: &mut mpsc::Receiver<NetEvent>, expected: &PeerId) {
+        while let Some(event) = rx.recv().await {
+            if matches!(event, NetEvent::PeerConnected { peer_id, .. } if &peer_id == expected) {
+                return;
+            }
+        }
+        panic!("missing connection");
+    }
+
+    async fn migrated(
+        rx: &mut mpsc::Receiver<NetEvent>,
+        expected: &PeerId,
+        promoted: bool,
+    ) -> RoomTicket {
+        while let Some(event) = rx.recv().await {
+            if let NetEvent::HostMigrated { host_id, host_name, ticket, is_self } = event {
+                let ticket = RoomTicket::decode(&ticket).unwrap();
+                assert_eq!(&host_id, expected);
+                assert_eq!(host_id.0, ticket.host.id.to_string());
+                assert_eq!(host_name, ticket.host_name);
+                assert_eq!(is_self, promoted);
+                assert_eq!(ticket.room_secret, [42; 16]);
+                assert_eq!(ticket.squad_name, "team");
+                return ticket;
+            }
+        }
+        panic!("missing migration");
+    }
+
+    #[tokio::test]
+    async fn learn_is_idempotent_even_at_capacity_but_still_checks_identity() -> Result<()> {
+        let (mut room, _events) = local_room(1, None).await?;
+        let [first, second, host] = [2, 3, 4].map(|seed| {
+            let key = iroh::SecretKey::from_bytes(&[seed; 32]).public();
+            PeerDirectoryEntry {
+                id: PeerId(key.to_string()),
+                name: format!("peer-{seed}"),
+                addr: EndpointAddr::new(key),
+            }
+        });
+        room.host_id = host.id;
+        room.learn(first.clone())?;
+        room.learn(second.clone())?;
+        room.learn(first.clone())?;
+        assert_eq!(room.directory.borrow().len(), MAX_ROOM_PEERS - 2);
+        assert!(room.learn(PeerDirectoryEntry { addr: second.addr, ..first }).is_err());
+        Ok(())
+    }
+
+    fn ordered_seeds() -> [u8; 4] {
+        let mut seeds = [2, 3, 4, 5];
+        seeds.sort_by_key(|s| iroh::SecretKey::from_bytes(&[*s; 32]).public().to_string());
+        seeds
+    }
+
+    async fn local_mesh() -> Result<[(Room, mpsc::Receiver<NetEvent>); 3]> {
+        let (mut host, mut events) = local_room(1, None).await?;
+        let ticket = invitation(&mut events);
+        let [_, winner, other, _] = ordered_seeds();
+        let (mut a, mut a_rx) = drive(&mut host, local_room(winner, Some(ticket.clone()))).await?;
+        let (mut b, mut b_rx) = drive(&mut host, local_room(other, Some(ticket))).await?;
+        let (a_id, b_id) = (a.self_id.clone(), b.self_id.clone());
+        drive(&mut a, drive(&mut b, async {
+            tokio::join!(connected(&mut a_rx, &b_id), connected(&mut b_rx, &a_id));
+        })).await;
+        Ok([(host, events), (a, a_rx), (b, b_rx)])
+    }
+
+    // Stop at the disconnect update, before Room::run can process any probe result.
+    async fn process_host_loss(room: &mut Room) -> Result<()> {
+        let old = room.host_id.clone();
+        while room.peers.contains_key(&old) {
+            let update = timeout(HANDSHAKE_TIMEOUT, room.inbox.recv()).await?.unwrap();
+            room.update(update).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn intentional_close_migrates_immediately_and_admits_new_guests() -> Result<()> {
+        let [(host, _events), (mut a, mut a_rx), (mut b, mut b_rx)] = local_mesh().await?;
+        let [lower, _, _, higher] = ordered_seeds();
+        let (a_id, b_id) = (a.self_id.clone(), b.self_id.clone());
+        let link = b.peers[&a_id].conn.stable_id();
+        let queue = a.peers[&b_id].video.clone();
+        b.learn(b.peers[&a_id].entry.clone())?;
+        host.close_intentionally();
+        process_host_loss(&mut a).await?;
+        process_host_loss(&mut b).await?;
+        assert!(a.host_probe.is_none() && b.host_probe.is_none());
+        assert_eq!(a.host_id, a_id);
+        assert_eq!(b.host_id, a_id);
+        let (promoted, remote) = tokio::join!(
+            migrated(&mut a_rx, &a_id, true), migrated(&mut b_rx, &a_id, false)
+        );
+        assert_eq!(remote.host_name, a.nickname);
+        let retry = RoomTicket::decode(b.current_ticket.as_deref().unwrap())?;
+        assert_eq!(retry.host.id, remote.host.id);
+        assert!(a.is_host() && b.directory.borrow().is_empty());
+        assert_eq!(b.peers[&a_id].conn.stable_id(), link);
+        assert!(Arc::ptr_eq(&queue, &a.peers[&b_id].video));
+        assert!(a.peers[&b_id].conn.close_reason().is_none());
+
+        a.command(NetCommand::SendAudioPacket(AudioFramePacket {
+            channels: 2, sample_rate_khz: 48, seq: 7, samples_per_channel: 1,
+            payload: Bytes::from_static(b"audio"),
+        }));
+        a.command(NetCommand::SendVideoFrame(VideoFramePacket {
+            flags: VideoFramePacket::KEYFRAME, width: 1280, height: 720, seq: 8, timestamp_us: 0,
+            payload: Bytes::from_static(b"video"),
+        }));
+        timeout(HANDSHAKE_TIMEOUT, async {
+            let (mut audio, mut video) = (false, false);
+            while !audio || !video {
+                match b_rx.recv().await.unwrap() {
+                    NetEvent::AudioPacketReceived { peer_id, packet } if peer_id == a_id => {
+                        audio = packet.seq == 7;
+                    }
+                    NetEvent::VideoFrameReceived { peer_id, frame } if peer_id == a_id => {
+                        video = frame.seq == 8;
+                    }
+                    _ => {}
+                }
+            }
+        }).await?;
+
+        // Invites work on either side of the host ID. The fourth member sees both teammates.
+        let (c, _c_rx) = drive(&mut a, local_room(lower, Some(remote))).await?;
+        let (d, _d_rx) = drive(&mut a, local_room(higher, Some(promoted.clone()))).await?;
+        assert!(c.self_id < a_id && d.self_id > a_id);
+        assert_eq!(d.directory.borrow().len(), MAX_ROOM_PEERS - 2);
+        assert_eq!(a.peers.len(), MAX_ROOM_PEERS - 1);
+        // The original guest must now trust the new host's PeerJoined messages.
+        timeout(HANDSHAKE_TIMEOUT, async {
+            while b.directory.borrow().len() < MAX_ROOM_PEERS - 2 {
+                let update = b.inbox.recv().await.unwrap();
+                b.update(update).await.unwrap();
+            }
+        }).await?;
+        assert_eq!(b.peers[&a_id].conn.stable_id(), link);
+        let Err(rejected) = drive(&mut a, local_room(6, Some(promoted))).await else {
+            panic!("accepted a fifth member");
+        };
+        assert!(matches!(rejected.downcast_ref(), Some(SessionError::Rejected(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolated_drop_restores_original_host_without_replacing_mesh() -> Result<()> {
+        let [(mut host, _events), (mut a, _a_rx), (mut b, mut b_rx)] = local_mesh().await?;
+        let old = b.peers[&host.self_id].conn.clone();
+        let mesh = a.peers[&b.self_id].conn.stable_id();
+        let queue = b.peers[&a.self_id].video.clone();
+        host.peers[&b.self_id].conn.close(CLOSE_TRANSPORT_ERROR.into(), b"lost");
+        process_host_loss(&mut b).await?;
+        assert!(b.host_probe.is_some());
+        let id = host.self_id.clone();
+        drive(&mut host, drive(&mut a, drive(&mut b, connected(&mut b_rx, &id)))).await;
+        assert!(b.host_probe.is_none() && b.current_ticket.is_none());
+        assert_eq!(b.host_id, id);
+        assert_ne!(b.peers[&id].conn.stable_id(), old.stable_id());
+        assert!(host.pending_departures.is_empty());
+        assert_eq!(a.peers[&b.self_id].conn.stable_id(), mesh);
+        assert!(Arc::ptr_eq(&queue, &b.peers[&a.self_id].video));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_probe_elects_connected_survivor_over_lower_offline_id() -> Result<()> {
+        let [(host, _events), (a, _a_rx), (mut b, mut b_rx)] = local_mesh().await?;
+        let key = iroh::SecretKey::from_bytes(&[ordered_seeds()[0]; 32]).public();
+        let offline = PeerId(key.to_string());
+        assert!(offline < a.self_id && a.self_id < b.self_id);
+        b.learn(PeerDirectoryEntry {
+            id: offline, name: "offline".into(), addr: EndpointAddr::new(key),
+        })?;
+        // No host accept loop is running, so the bounded probe cannot receive Welcome.
+        host.peers[&b.self_id].conn.close(CLOSE_TRANSPORT_ERROR.into(), b"lost");
+        process_host_loss(&mut b).await?;
+        assert!(b.host_probe.is_some());
+        assert_eq!(b.host_id, host.self_id);
+        drive(&mut b, migrated(&mut b_rx, &a.self_id, false)).await;
+        assert!(b.host_probe.is_none());
+        assert_eq!(b.host_id, a.self_id);
+        assert!(b.directory.borrow().is_empty() && b.dialing.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn promotion_resends_membership_once_after_grace_period() -> Result<()> {
+        let [(host, _events), (mut a, _a_rx), (mut b, _b_rx)] = local_mesh().await?;
+        host.close_intentionally();
+        process_host_loss(&mut a).await?;
+        process_host_loss(&mut b).await?;
+        let at = a.resync_membership_at.unwrap();
+        let invite = RoomTicket::decode(a.current_ticket.as_deref().unwrap())?;
+        let (c, _c_rx) = drive(&mut a, local_room(6, Some(invite))).await?;
+        // Discard the first announcement, as if B had not yet recognized A.
+        loop {
+            let update = timeout(HANDSHAKE_TIMEOUT, b.inbox.recv()).await?.unwrap();
+            if matches!(&update.message, Some(ControlMessage::PeerJoined(p)) if p.id == c.self_id) {
+                break;
+            }
+            b.update(update).await?;
+        }
+        assert!(b.directory.borrow().is_empty());
+        a.maintain_membership(at);
+        assert!(a.resync_membership_at.is_none());
+        while !b.directory.borrow().iter().any(|p| p.id == c.self_id) {
+            let update = timeout(HANDSHAKE_TIMEOUT, b.inbox.recv()).await?.unwrap();
+            b.update(update).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_probe_after_last_teammate_leaves_returns_host_lost() -> Result<()> {
+        let [(host, _events), (a, _a_rx), (mut b, _b_rx)] = local_mesh().await?;
+        host.peers[&b.self_id].conn.close(CLOSE_TRANSPORT_ERROR.into(), b"lost");
+        process_host_loss(&mut b).await?;
+        assert!(b.host_probe.is_some());
+        a.close_intentionally();
+        let (_tx, mut commands) = mpsc::channel(1);
+        let err = timeout(HANDSHAKE_TIMEOUT, b.run(&mut commands)).await?.unwrap_err();
+        assert!(matches!(err.downcast_ref(), Some(SessionError::HostLost)));
+        assert!(b.peers.is_empty() && b.host_probe.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_to_one_retains_intentional_close_and_host_lost() -> Result<()> {
+        for (seed, code) in [(2, CLOSE_INTENTIONAL), (3, CLOSE_TRANSPORT_ERROR)] {
+            let (mut host, mut events) = local_room(1, None).await?;
+            let invite = invitation(&mut events);
+            let (mut guest, _rx) = drive(&mut host, local_room(seed, Some(invite))).await?;
+            host.peers[&guest.self_id].conn.close(code.into(), b"left");
+            let (_tx, mut commands) = mpsc::channel(1);
+            let err = timeout(HANDSHAKE_TIMEOUT, guest.run(&mut commands)).await?.unwrap_err();
+            if code == CLOSE_INTENTIONAL {
+                assert_eq!(err.to_string(), "방장이 방을 닫았습니다");
+            } else {
+                assert!(matches!(err.downcast_ref(), Some(SessionError::HostLost)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn close_codes_preserve_legacy_leave_and_backpressure() {
         assert_eq!((CLOSE_INTENTIONAL, CLOSE_BACKPRESSURE, CLOSE_TRANSPORT_ERROR), (0, 1, 2));
     }
@@ -1015,9 +1471,9 @@ mod tests {
         let (commands, mut rx) = mpsc::channel(1);
         let (events, _events_rx) = mpsc::channel(1);
         commands.send(NetCommand::LeaveRoom).await.unwrap();
-        let launch = RoomLaunch::Join { nickname: "p".into(), ticket: "unused".into(), guest_key: [0; 32] };
+        let mut launch = RoomLaunch::Join { nickname: "p".into(), ticket: "unused".into(), guest_key: [0; 32] };
         let mut delay = Some(Duration::from_secs(4));
-        let next = timeout(Duration::from_secs(1), session_once(launch, &mut rx, &events, &mut delay))
+        let next = timeout(Duration::from_secs(1), session_once(&mut launch, &mut rx, &events, &mut delay))
             .await.unwrap().unwrap();
         assert!(matches!(next, Some(NetCommand::LeaveRoom)));
     }

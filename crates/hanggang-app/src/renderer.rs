@@ -606,7 +606,7 @@ impl OffscreenRenderer {
             }
             ctx.Unmap(&self.staging, 0);
         }
-        for pixel in rgba.chunks_exact_mut(4) {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
             pixel[3] = 255;
         }

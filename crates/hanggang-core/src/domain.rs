@@ -400,6 +400,7 @@ mod tests {
     fn room_limits_and_preferences() {
         let mut room = ActiveRoom {
             is_host: true,
+            squad_name: String::new(),
             ticket: String::new(),
             self_id: PeerId("me".into()),
             self_name: "me".into(),

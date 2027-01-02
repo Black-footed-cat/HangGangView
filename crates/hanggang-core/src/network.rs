@@ -26,7 +26,12 @@ const MAX_PENDING: usize = 8;
 
 #[derive(Debug)]
 pub enum NetCommand {
-    HostRoom { nickname: String },
+    HostRoom {
+        nickname: String,
+        squad_name: String,
+        secret_key: Option<[u8; 32]>,
+        room_secret: Option<[u8; 16]>,
+    },
     JoinRoom { nickname: String, ticket: String },
     LeaveRoom,
     UpdateLocalStreamMeta {
@@ -38,14 +43,15 @@ pub enum NetCommand {
     },
     SendVideoFrame(VideoFramePacket),
     SendAudioPacket(AudioFramePacket),
+    SendTacticalPing { target_peer: PeerId, nx: f32, ny: f32 },
     SetPeerVideoPaused { peer_id: PeerId, paused: bool },
     RequestKeyframe { peer_id: PeerId },
 }
 
 #[derive(Debug)]
 pub enum NetEvent {
-    RoomHosted { self_id: PeerId, ticket: String },
-    RoomJoined { self_id: PeerId, ticket: String },
+    RoomHosted { self_id: PeerId, ticket: String, squad_name: String },
+    RoomJoined { self_id: PeerId, ticket: String, squad_name: String },
     RoomError(String),
     PeerConnected { peer_id: PeerId, name: String },
     PeerDisconnected { peer_id: PeerId },
@@ -60,6 +66,7 @@ pub enum NetEvent {
     PeerRtt { peer_id: PeerId, rtt_ms: u32 },
     VideoFrameReceived { peer_id: PeerId, frame: VideoFramePacket },
     AudioPacketReceived { peer_id: PeerId, packet: AudioFramePacket },
+    TacticalPing { from_peer: PeerId, from_name: String, target_peer: PeerId, nx: f32, ny: f32 },
     KeyframeRequested,
     ActiveVideoReceiversChanged(usize),
 }
@@ -75,9 +82,13 @@ pub fn spawn_network() -> (mpsc::Sender<NetCommand>, mpsc::Receiver<NetEvent>) {
     tokio::spawn(async move {
         let mut next = commands.recv().await;
         while let Some(command) = next {
-            let (nickname, ticket) = match command {
-                NetCommand::HostRoom { nickname } => (nickname, None),
-                NetCommand::JoinRoom { nickname, ticket } => (nickname, Some(ticket)),
+            let launch = match command {
+                NetCommand::HostRoom { nickname, squad_name, secret_key, room_secret } => {
+                    RoomLaunch::Host { nickname, squad_name, secret_key, room_secret }
+                }
+                NetCommand::JoinRoom { nickname, ticket } => {
+                    RoomLaunch::Join { nickname, ticket }
+                }
                 _ => {
                     next = commands.recv().await;
                     continue;
@@ -85,7 +96,7 @@ pub fn spawn_network() -> (mpsc::Sender<NetCommand>, mpsc::Receiver<NetEvent>) {
             };
             let result = tokio::select! {
                 _ = events.closed() => break,
-                result = session(nickname, ticket, &mut commands, &events) => result,
+                result = session(launch, &mut commands, &events) => result,
             };
             next = match result {
                 Ok(command) => command,
@@ -111,13 +122,25 @@ fn stream_meta(command: NetCommand) -> Option<ControlMessage> {
     }
 }
 
+enum RoomLaunch {
+    Host {
+        nickname: String,
+        squad_name: String,
+        secret_key: Option<[u8; 32]>,
+        room_secret: Option<[u8; 16]>,
+    },
+    Join {
+        nickname: String,
+        ticket: String,
+    },
+}
+
 async fn session(
-    nickname: String,
-    ticket: Option<String>,
+    launch: RoomLaunch,
     commands: &mut Commands,
     events: &Events,
 ) -> Result<Option<NetCommand>> {
-    let setup = timeout(Duration::from_secs(45), Room::open(nickname, ticket, events.clone()));
+    let setup = timeout(Duration::from_secs(45), Room::open(launch, events.clone()));
     tokio::pin!(setup);
     let mut meta = None;
     let mut room = loop {
@@ -126,6 +149,7 @@ async fn session(
             command = commands.recv() => match command {
                 Some(cmd @ NetCommand::UpdateLocalStreamMeta { .. }) => meta = stream_meta(cmd),
                 Some(NetCommand::SendVideoFrame(_) | NetCommand::SendAudioPacket(_)
+                    | NetCommand::SendTacticalPing { .. }
                     | NetCommand::SetPeerVideoPaused { .. } | NetCommand::RequestKeyframe { .. }) => {}
                 other => return Ok(other),
             }
@@ -258,21 +282,51 @@ struct Room {
 }
 
 impl Room {
-    async fn open(nickname: String, invite: Option<String>, events: Events) -> Result<Self> {
-        let invitation = invite.as_deref().map(RoomTicket::decode).transpose()?;
-        let endpoint = Endpoint::builder(presets::N0)
-            .alpns(vec![ALPN.to_vec()])
-            .bind()
-            .await?;
+    async fn open(launch: RoomLaunch, events: Events) -> Result<Self> {
+        let (nickname, invitation, secret_key, fixed_room_secret, host_squad_name) = match launch {
+            RoomLaunch::Host { nickname, squad_name, secret_key, room_secret } => {
+                (nickname, None, secret_key, room_secret, squad_name)
+            }
+            RoomLaunch::Join { nickname, ticket } => {
+                (nickname, Some(RoomTicket::decode(&ticket)?), None, None, String::new())
+            }
+        };
+        let mut builder = Endpoint::builder(presets::N0).alpns(vec![ALPN.to_vec()]);
+        if let Some(bytes) = secret_key {
+            builder = builder.secret_key(iroh::SecretKey::from_bytes(&bytes));
+        }
+        let endpoint = builder.bind().await?;
         endpoint.online().await;
         let self_id = PeerId(endpoint.id().to_string());
+        let is_join = invitation.is_some();
         let ticket = match invitation {
             Some(ticket) => ticket,
             None => {
-                let mut room_secret = [0; 16];
-                rand::rngs::OsRng.try_fill_bytes(&mut room_secret)?;
-                RoomTicket { host: endpoint.addr(), room_secret, host_name: nickname.clone() }
+                let room_secret = match fixed_room_secret {
+                    Some(secret) => secret,
+                    None => {
+                        let mut s = [0; 16];
+                        rand::rngs::OsRng.try_fill_bytes(&mut s)?;
+                        s
+                    }
+                };
+                let squad_name = if host_squad_name.trim().is_empty() {
+                    format!("{nickname}의 스쿼드")
+                } else {
+                    host_squad_name
+                };
+                RoomTicket {
+                    host: endpoint.addr(),
+                    room_secret,
+                    host_name: nickname.clone(),
+                    squad_name,
+                }
             }
+        };
+        let squad_name = if ticket.squad_name.trim().is_empty() {
+            format!("{}의 스쿼드", ticket.host_name)
+        } else {
+            ticket.squad_name.clone()
         };
         let host_id = PeerId(ticket.host.id.to_string());
         let (updates, inbox) = mpsc::channel(32);
@@ -293,7 +347,7 @@ impl Room {
             started: Instant::now(),
         };
         let encoded = ticket.encode()?;
-        if invite.is_some() {
+        if is_join {
             ensure!(!room.is_host(), "cannot join self");
             let (link, peers) = Link::dial(&room.endpoint, ticket.host.clone(), &room.hello()).await?;
             ensure!(peers.len() < MAX_ROOM_PEERS - 1, "invalid room directory");
@@ -302,13 +356,13 @@ impl Room {
                 name: ticket.host_name,
                 addr: ticket.host,
             };
-            room.events.send(NetEvent::RoomJoined { self_id, ticket: encoded }).await?;
+            room.events.send(NetEvent::RoomJoined { self_id, ticket: encoded, squad_name }).await?;
             room.attach(link, host, None).await?;
             for entry in peers {
                 room.learn(entry)?;
             }
         } else {
-            room.events.send(NetEvent::RoomHosted { self_id, ticket: encoded }).await?;
+            room.events.send(NetEvent::RoomHosted { self_id, ticket: encoded, squad_name }).await?;
         }
         Ok(room)
     }
@@ -545,6 +599,18 @@ impl Room {
                 let rtt_ms = now.saturating_sub(sent_ms).min(u64::from(u32::MAX)) as u32;
                 let _ = self.events.try_send(NetEvent::PeerRtt { peer_id: id, rtt_ms });
             }
+            ControlMessage::TacticalPing { target_peer, nx, ny } => {
+                if nx.is_finite() && ny.is_finite() {
+                    let from_name = peer.entry.name.clone();
+                    let _ = self.events.try_send(NetEvent::TacticalPing {
+                        from_peer: id,
+                        from_name,
+                        target_peer,
+                        nx: nx.clamp(0.0, 1.0),
+                        ny: ny.clamp(0.0, 1.0),
+                    });
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -587,6 +653,15 @@ impl Room {
             NetCommand::RequestKeyframe { peer_id } => {
                 if let Some(peer) = self.peers.get(&peer_id) {
                     peer.send(ControlMessage::RequestKeyframe);
+                }
+            }
+            NetCommand::SendTacticalPing { target_peer, nx, ny } => {
+                if nx.is_finite() && ny.is_finite() {
+                    self.broadcast(&ControlMessage::TacticalPing {
+                        target_peer,
+                        nx: nx.clamp(0.0, 1.0),
+                        ny: ny.clamp(0.0, 1.0),
+                    });
                 }
             }
             _ => {}

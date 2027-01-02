@@ -9,48 +9,60 @@ pub struct PeerId(pub String);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamPreset {
-    #[default]
-    P720Fps30,
+    #[serde(alias = "P720Fps30")]
     P720Fps60,
     P1080Fps30,
+    #[default]
+    P1080Fps60,
+    P1440Fps60,
 }
 
 impl StreamPreset {
-    pub const ALL: [Self; 3] = [Self::P720Fps30, Self::P720Fps60, Self::P1080Fps30];
+    pub const ALL: [Self; 4] = [
+        Self::P720Fps60,
+        Self::P1080Fps30,
+        Self::P1080Fps60,
+        Self::P1440Fps60,
+    ];
 
     pub const fn width(self) -> u32 {
         match self {
-            Self::P1080Fps30 => 1920,
-            _ => 1280,
+            Self::P720Fps60 => 1280,
+            Self::P1080Fps30 | Self::P1080Fps60 => 1920,
+            Self::P1440Fps60 => 2560,
         }
     }
 
     pub const fn height(self) -> u32 {
         match self {
-            Self::P1080Fps30 => 1080,
-            _ => 720,
+            Self::P720Fps60 => 720,
+            Self::P1080Fps30 | Self::P1080Fps60 => 1080,
+            Self::P1440Fps60 => 1440,
         }
     }
 
     pub const fn fps(self) -> u32 {
         match self {
-            Self::P720Fps60 => 60,
-            _ => 30,
+            Self::P1080Fps30 => 30,
+            Self::P720Fps60 | Self::P1080Fps60 | Self::P1440Fps60 => 60,
         }
     }
 
     pub const fn bitrate_kbps(self) -> u32 {
         match self {
-            Self::P720Fps30 => 2500,
-            _ => 4500,
+            Self::P720Fps60 => 4500,
+            Self::P1080Fps30 => 5000,
+            Self::P1080Fps60 => 8500,
+            Self::P1440Fps60 => 14000,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::P720Fps30 => "720p30",
             Self::P720Fps60 => "720p60",
             Self::P1080Fps30 => "1080p30",
+            Self::P1080Fps60 => "1080p60",
+            Self::P1440Fps60 => "1440p60",
         }
     }
 }
@@ -66,6 +78,7 @@ pub enum RoomState {
 #[derive(Clone, Debug)]
 pub struct ActiveRoom {
     pub is_host: bool,
+    pub squad_name: String,
     pub ticket: String,
     pub self_id: PeerId,
     pub self_name: String,

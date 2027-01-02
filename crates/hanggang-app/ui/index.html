@@ -1,0 +1,1648 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>HangGangView v2 — Obsidian Studio</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" />
+<style>
+  @font-face {
+    font-family: "Pretendard";
+    src: url("fonts/Pretendard-Regular.ttf") format("truetype");
+    font-weight: 400;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "Pretendard";
+    src: url("fonts/Pretendard-Medium.ttf") format("truetype");
+    font-weight: 500;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "Pretendard";
+    src: url("fonts/Pretendard-SemiBold.ttf") format("truetype");
+    font-weight: 600 700;
+    font-display: swap;
+  }
+  :root {
+    --void: #07080a;
+    --surface: rgba(16, 18, 24, 0.84);
+    --surface-solid: #101218;
+    --surface-deep: #0b0d12;
+    --raised: rgba(25, 29, 39, 0.9);
+    --raised-hover: rgba(34, 40, 53, 0.95);
+    --raised-active: rgba(44, 51, 68, 0.98);
+    --glass: rgba(15, 18, 25, 0.76);
+    --glass-heavy: rgba(14, 17, 24, 0.88);
+    --hairline: rgba(245, 247, 250, 0.08);
+    --hairline-soft: rgba(245, 247, 250, 0.05);
+    --hairline-strong: rgba(245, 247, 250, 0.14);
+    --specular: rgba(245, 247, 250, 0.14);
+    --ink: #f5f7fa;
+    --ink-dim: rgba(245, 247, 250, 0.86);
+    --secondary: #9ca3b2;
+    --muted: #8a93a5;
+    --dark-ink: #07080a;
+    --mint: #3fcf8e;
+    --mint-soft: rgba(63, 207, 142, 0.13);
+    --mint-border: rgba(63, 207, 142, 0.32);
+    --mint-glow: rgba(63, 207, 142, 0.35);
+    --coral: #ff453a;
+    --coral-soft: rgba(255, 69, 58, 0.14);
+    --coral-border: rgba(255, 69, 58, 0.36);
+    --coral-ink: #ffd1cd;
+    --amber: #f5b971;
+    --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+    --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+    --font: "Pretendard Variable", "Pretendard", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --mono: "JetBrains Mono", "Cascadia Mono", "Consolas", ui-monospace, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: var(--void);
+    color: var(--ink);
+    font-family: var(--font);
+    font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  body.native-transparent { background: transparent; }
+
+  /* Standalone browser preview frame (hidden in real WebView2) */
+  body.demo-mode {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: radial-gradient(ellipse 80% 60% at 50% 0%, #111520 0%, #050608 70%);
+    gap: 14px; padding: 18px;
+  }
+  .demo-switcher {
+    display: none; align-items: center; gap: 6px; padding: 8px 10px;
+    background: rgba(16, 19, 27, 0.85); border: 1px solid var(--hairline-strong);
+    border-radius: 999px; backdrop-filter: blur(20px);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), inset 0 1px 0 var(--specular);
+    z-index: 100;
+  }
+  body.demo-mode .demo-switcher { display: flex; }
+  .demo-chip {
+    border: 0; background: transparent; color: var(--secondary);
+    font-family: var(--font); font-size: 12px; font-weight: 500;
+    padding: 6px 13px; border-radius: 999px; cursor: pointer;
+    transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
+  }
+  .demo-chip:hover { color: var(--ink); background: rgba(245, 247, 250, 0.06); }
+  .demo-chip.active { background: var(--ink); color: var(--dark-ink); font-weight: 600; }
+  .demo-hint {
+    font-size: 11.5px; color: var(--muted); padding: 0 10px 0 6px;
+    border-left: 1px solid var(--hairline);
+  }
+
+  /* App viewport */
+  .app-shell {
+    position: relative; width: 100%; height: 100%;
+    display: flex; flex-direction: column;
+    background: var(--void);
+    overflow: hidden;
+    transition: width 280ms var(--ease-spring), height 280ms var(--ease-spring),
+                border-radius 280ms var(--ease-spring), opacity 180ms ease;
+  }
+  body.native-transparent .app-shell { background: transparent; }
+  body.demo-mode .app-shell {
+    width: min(1220px, calc(100vw - 36px));
+    height: min(740px, calc(100vh - 88px));
+    border-radius: 14px;
+    border: 1px solid rgba(245, 247, 250, 0.11);
+    box-shadow: 0 36px 100px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(0,0,0,0.6);
+  }
+  body.demo-mode .app-shell.pip-mode {
+    width: 440px; height: 248px; border-radius: 16px;
+    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(245, 247, 250, 0.15);
+  }
+
+  /* Top-lit Obsidian Glass utility */
+  .glass {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, rgba(255, 255, 255, 0.0) 42%),
+                var(--glass);
+    backdrop-filter: blur(26px) saturate(145%);
+    -webkit-backdrop-filter: blur(26px) saturate(145%);
+    border: 1px solid var(--hairline);
+    box-shadow: 0 20px 56px rgba(0, 0, 0, 0.56), inset 0 1px 0 var(--specular);
+  }
+
+  /* Status dot */
+  .dot {
+    width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;
+    background: var(--muted); position: relative;
+  }
+  .dot.mint { background: var(--mint); }
+  .dot.coral { background: var(--coral); }
+  .dot.pulse::after {
+    content: ""; position: absolute; inset: -4px; border-radius: 50%;
+    border: 1.5px solid currentColor; opacity: 0;
+    animation: dotPulse 2.2s var(--ease-out) infinite;
+  }
+  .dot.mint.pulse { color: var(--mint); }
+  .dot.coral.pulse { color: var(--coral); }
+  @keyframes dotPulse {
+    0% { transform: scale(0.6); opacity: 0.7; }
+    100% { transform: scale(1.9); opacity: 0; }
+  }
+
+  /* Titlebar */
+  .titlebar {
+    height: 42px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 0 0 14px;
+    background: rgba(7, 8, 10, 0.92);
+    border-bottom: 1px solid var(--hairline-soft);
+    z-index: 30;
+  }
+  .app-shell.pip-mode .titlebar { display: none; }
+  .tb-left, .tb-right { display: flex; align-items: center; height: 100%; }
+  .tb-left { gap: 11px; flex: 1; min-width: 0; }
+  .brand { display: flex; align-items: center; gap: 9px; flex-shrink: 0; }
+  .brand-name { font-size: 13px; font-weight: 600; letter-spacing: -0.02em; color: var(--ink-dim); }
+  .tb-sep { width: 1px; height: 13px; background: var(--hairline-strong); flex-shrink: 0; }
+  .tb-status {
+    display: flex; align-items: center; gap: 7px;
+    font-size: 12px; font-weight: 500; color: var(--secondary);
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  .tb-status.live { color: var(--ink-dim); }
+  .tb-status .sub { color: var(--muted); font-family: var(--mono); font-size: 11px; }
+
+  .tb-actions { display: flex; align-items: center; gap: 3px; padding-right: 6px; }
+  .ghost-btn {
+    height: 28px; padding: 0 10px; border-radius: 8px; border: 0;
+    background: transparent; color: var(--secondary);
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: var(--font); font-size: 12px; font-weight: 500;
+    cursor: pointer; transition: background 140ms var(--ease-out), color 140ms var(--ease-out), transform 100ms ease;
+  }
+  .ghost-btn:hover { background: rgba(245, 247, 250, 0.07); color: var(--ink); }
+  .ghost-btn:active { transform: scale(0.97); }
+  .ghost-btn.copied { color: var(--mint); }
+  .ghost-btn.danger:hover { background: var(--coral-soft); color: var(--coral-ink); }
+  .ghost-btn.icon-only { padding: 0; width: 30px; justify-content: center; }
+
+  .win-controls { display: flex; height: 100%; }
+  .win-btn {
+    width: 44px; height: 100%; border: 0; background: transparent;
+    color: var(--muted); display: grid; place-items: center; cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .win-btn:hover { background: rgba(245, 247, 250, 0.07); color: var(--ink); }
+  .win-btn.close:hover { background: rgba(224, 49, 55, 0.85); color: #fff; }
+
+  /* Workspace container */
+  .workspace {
+    position: relative; flex: 1; min-height: 0; width: 100%;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+
+  /* Ambient radial glow for Lobby & Waiting Room */
+  .ambient-glow {
+    position: absolute; inset: 0; pointer-events: none; z-index: 0;
+    background:
+      radial-gradient(ellipse 56% 42% at 50% 24%, rgba(210, 224, 245, 0.05) 0%, transparent 72%),
+      radial-gradient(ellipse 40% 30% at 50% 85%, rgba(63, 207, 142, 0.03) 0%, transparent 70%);
+  }
+
+  /* ==================== LOBBY (SAVED SQUADS HUB) ==================== */
+  .lobby-wrap {
+    position: relative; z-index: 1; flex: 1;
+    display: grid; place-items: center; padding: 24px;
+  }
+  .lobby-card {
+    width: min(500px, 100%);
+    border-radius: 24px; padding: 28px;
+    display: flex; flex-direction: column; gap: 22px;
+    animation: cardIn 260ms var(--ease-spring);
+  }
+  @keyframes cardIn {
+    from { opacity: 0; transform: translateY(8px) scale(0.985); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .lobby-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .lobby-brand { display: flex; align-items: center; gap: 12px; }
+  .brand-emblem {
+    width: 34px; height: 34px; border-radius: 10px;
+    background: linear-gradient(180deg, rgba(255,255,255,0.08), rgba(255,255,255,0.02));
+    border: 1px solid var(--hairline-strong);
+    display: grid; place-items: center;
+  }
+  .lobby-title { font-size: 20px; font-weight: 700; letter-spacing: -0.03em; }
+
+  .nick-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    height: 32px; padding: 0 11px 0 8px; border-radius: 999px;
+    background: rgba(245, 247, 250, 0.045); border: 1px solid var(--hairline);
+    transition: border-color 140ms ease, background 140ms ease;
+  }
+  .nick-pill:focus-within { border-color: rgba(245, 247, 250, 0.3); background: rgba(245, 247, 250, 0.07); }
+  .nick-avatar {
+    width: 20px; height: 20px; border-radius: 50%;
+    background: var(--raised-active); color: var(--ink);
+    font-size: 11px; font-weight: 600; display: grid; place-items: center;
+  }
+  .nick-input {
+    width: 68px; border: 0; outline: 0; background: transparent;
+    color: var(--ink); font-family: var(--font); font-size: 12.5px; font-weight: 500;
+  }
+
+  .squad-section { display: flex; flex-direction: column; gap: 8px; }
+  .section-label {
+    font-size: 11.5px; font-weight: 500; color: var(--muted);
+    padding: 0 4px; display: flex; justify-content: space-between; align-items: center;
+  }
+  .squad-list { display: flex; flex-direction: column; gap: 7px; }
+  .squad-row {
+    width: 100%; border: 1px solid var(--hairline); border-radius: 15px;
+    background: rgba(245, 247, 250, 0.025);
+    padding: 13px 15px; display: flex; align-items: center; gap: 13px;
+    cursor: pointer; text-align: left; color: var(--ink); font-family: var(--font);
+    transition: background 160ms var(--ease-out), border-color 160ms var(--ease-out), transform 140ms var(--ease-spring);
+  }
+  .squad-row:hover {
+    background: rgba(245, 247, 250, 0.06);
+    border-color: var(--hairline-strong);
+    transform: translateY(-1px);
+  }
+  .squad-row:active { transform: scale(0.99); }
+  .squad-badge {
+    width: 38px; height: 38px; border-radius: 11px; flex-shrink: 0;
+    background: var(--raised); border: 1px solid var(--hairline);
+    display: grid; place-items: center; font-size: 14px; font-weight: 700; color: var(--ink);
+  }
+  .squad-row.live .squad-badge {
+    background: var(--mint-soft); border-color: var(--mint-border); color: var(--mint);
+  }
+  .squad-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .squad-name { font-size: 14px; font-weight: 600; letter-spacing: -0.015em; }
+  .squad-sub {
+    font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px;
+    font-variant-numeric: tabular-nums;
+  }
+  .squad-go {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 12px; font-weight: 500; color: var(--secondary);
+    padding: 5px 10px; border-radius: 8px;
+    transition: color 140ms ease, background 140ms ease;
+  }
+  .squad-row:hover .squad-go { color: var(--ink); background: rgba(245, 247, 250, 0.08); }
+
+  .lobby-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+  .btn-primary {
+    height: 44px; border-radius: 13px; border: 0;
+    background: var(--ink); color: var(--dark-ink);
+    font-family: var(--font); font-size: 13.5px; font-weight: 600; letter-spacing: -0.015em;
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    cursor: pointer; transition: background 140ms ease, transform 120ms var(--ease-spring);
+  }
+  .btn-primary:hover { background: #ffffff; }
+  .btn-primary:active { transform: scale(0.98); background: #dce2ec; }
+
+  .btn-tonal {
+    height: 44px; border-radius: 13px;
+    background: rgba(245, 247, 250, 0.055); border: 1px solid var(--hairline);
+    color: var(--ink-dim); font-family: var(--font); font-size: 13.5px; font-weight: 500;
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    cursor: pointer; transition: background 140ms ease, border-color 140ms ease, transform 120ms var(--ease-spring);
+  }
+  .btn-tonal:hover { background: rgba(245, 247, 250, 0.09); border-color: var(--hairline-strong); color: var(--ink); }
+  .btn-tonal:active { transform: scale(0.98); }
+
+  .join-drawer {
+    display: flex; gap: 8px; overflow: hidden;
+    max-height: 0; opacity: 0; margin-top: -14px;
+    transition: max-height 220ms var(--ease-spring), opacity 180ms ease, margin-top 220ms var(--ease-spring);
+  }
+  .join-drawer.open { max-height: 52px; opacity: 1; margin-top: -6px; }
+  .code-input {
+    flex: 1; height: 42px; padding: 0 14px; border-radius: 12px;
+    background: var(--surface-deep); border: 1px solid var(--hairline-strong);
+    color: var(--ink); font-family: var(--mono); font-size: 12.5px; outline: 0;
+  }
+  .code-input:focus { border-color: rgba(245, 247, 250, 0.4); }
+  .code-input::placeholder { font-family: var(--font); color: var(--muted); }
+
+  /* ==================== STAGE (WAITING + LIVE VIDEO) ==================== */
+  .stage {
+    position: relative; z-index: 1; flex: 1; min-height: 0;
+    padding: 10px 10px 80px 10px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .app-shell.pip-mode .stage { padding: 0; }
+
+  /* Waiting room */
+  .waiting-wrap {
+    display: flex; flex-direction: column; align-items: center; gap: 28px;
+    animation: cardIn 240ms var(--ease-spring);
+  }
+  .seat-grid { display: flex; gap: 12px; }
+  .seat-card {
+    width: 112px; height: 118px; border-radius: 18px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px;
+    transition: transform 180ms var(--ease-spring), border-color 160ms ease, background 160ms ease;
+  }
+  .seat-card.occupied {
+    background: linear-gradient(180deg, rgba(255,255,255,0.04) 0%, transparent 45%), var(--surface-solid);
+    border: 1px solid var(--hairline);
+    box-shadow: inset 0 1px 0 var(--specular);
+  }
+  .seat-card.empty {
+    background: rgba(245, 247, 250, 0.02);
+    border: 1px solid var(--hairline-soft);
+    cursor: pointer; color: var(--muted);
+  }
+  .seat-card.empty:hover {
+    background: rgba(245, 247, 250, 0.055);
+    border-color: var(--hairline-strong);
+    color: var(--ink); transform: translateY(-2px);
+  }
+  .seat-avatar {
+    width: 40px; height: 40px; border-radius: 50%;
+    background: var(--raised); border: 1px solid var(--hairline-strong);
+    display: grid; place-items: center; font-size: 14px; font-weight: 600;
+  }
+  .seat-name { font-size: 12.5px; font-weight: 500; color: var(--ink); }
+  .seat-state {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11px; color: var(--secondary); font-variant-numeric: tabular-nums;
+  }
+  .waiting-copy { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .waiting-title { font-size: 15px; font-weight: 500; color: var(--ink-dim); letter-spacing: -0.015em; }
+  .waiting-sub {
+    display: flex; align-items: center; gap: 6px;
+    font-size: 12.5px; color: var(--muted);
+  }
+  .kbd {
+    display: inline-grid; place-items: center; height: 22px; padding: 0 8px;
+    border-radius: 6px; background: var(--raised); border: 1px solid var(--hairline-strong);
+    font-family: var(--mono); font-size: 11px; font-weight: 600; color: var(--secondary);
+  }
+
+  /* Live Video Grid */
+  .tile-grid {
+    width: 100%; height: 100%;
+    display: grid; gap: 8px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+  }
+  .tile-grid.count-1 { grid-template-columns: 1fr; grid-template-rows: 1fr; }
+  .tile-grid.count-2 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr; }
+  .tile-grid.count-3 .tile:nth-child(3) {
+    grid-column: 1 / -1; justify-self: center; width: calc(50% - 4px);
+  }
+  .app-shell.pip-mode .tile-grid { grid-template-columns: 1fr; grid-template-rows: 1fr; gap: 0; }
+  .app-shell.pip-mode .tile { border-radius: 16px; border: 0; }
+  .app-shell.pip-mode .tile:not(.pip-active) { display: none; }
+
+  .tile {
+    position: relative; width: 100%; height: 100%;
+    border-radius: 13px; overflow: hidden;
+    background: #0b0d12;
+    border: 1px solid rgba(245, 247, 250, 0.06);
+    cursor: crosshair;
+    transition: border-color 180ms ease;
+  }
+  body.native-transparent .tile { background: transparent; }
+  .tile:hover { border-color: rgba(245, 247, 250, 0.16); }
+  .tile canvas.demo-feed { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+
+  /* Tile Bottom-Left Peer Badge */
+  .peer-pill {
+    position: absolute; left: 10px; bottom: 10px; z-index: 5;
+    height: 30px; padding: 0 6px 0 11px; border-radius: 999px;
+    background: rgba(11, 13, 18, 0.72);
+    backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(245, 247, 250, 0.1);
+    display: inline-flex; align-items: center; gap: 7px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+    cursor: default;
+  }
+  .peer-name { font-size: 12px; font-weight: 500; color: var(--ink); }
+  .peer-res { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .mini-icon-btn {
+    width: 24px; height: 24px; border-radius: 50%; border: 0;
+    background: transparent; color: var(--ink-dim);
+    display: grid; place-items: center; cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .mini-icon-btn:hover { background: rgba(245, 247, 250, 0.12); color: #fff; }
+  .mini-icon-btn.muted { color: var(--muted); }
+
+  /* Tile Top-Right Hover HUD */
+  .tile-hud {
+    position: absolute; top: 10px; right: 10px; z-index: 6;
+    height: 34px; padding: 0 6px 0 11px; border-radius: 11px;
+    background: rgba(11, 13, 18, 0.78);
+    backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+    border: 1px solid rgba(245, 247, 250, 0.11);
+    display: inline-flex; align-items: center; gap: 6px;
+    opacity: 0; transform: translateY(-4px); pointer-events: none;
+    transition: opacity 150ms var(--ease-out), transform 180ms var(--ease-spring);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+    cursor: default;
+  }
+  .tile:hover .tile-hud, .tile-hud.pinned {
+    opacity: 1; transform: translateY(0); pointer-events: auto;
+  }
+  .app-shell.pip-mode .tile-hud { display: none; }
+  .hud-stats {
+    font-family: var(--mono); font-size: 11px; color: var(--secondary);
+    font-variant-numeric: tabular-nums; padding-right: 4px;
+  }
+  .hud-div { width: 1px; height: 14px; background: var(--hairline-strong); }
+
+  /* Custom sleek volume slider */
+  .vol-range {
+    -webkit-appearance: none; appearance: none;
+    width: 62px; height: 4px; border-radius: 999px;
+    background: rgba(245, 247, 250, 0.14); outline: 0; cursor: pointer;
+  }
+  .vol-range::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 11px; height: 11px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 6px rgba(0,0,0,0.6);
+    transition: transform 120ms var(--ease-spring);
+  }
+  .vol-range:hover::-webkit-slider-thumb { transform: scale(1.18); }
+
+  /* Right-click Ping Hint */
+  .ping-hint {
+    position: absolute; bottom: 12px; right: 12px; z-index: 4;
+    padding: 6px 12px; border-radius: 999px;
+    background: rgba(11, 13, 18, 0.62); backdrop-filter: blur(12px);
+    border: 1px solid rgba(245, 247, 250, 0.08);
+    font-size: 11px; color: var(--secondary);
+    opacity: 0; transition: opacity 160ms ease; pointer-events: none;
+  }
+  .tile:hover .ping-hint { opacity: 0.9; }
+  .app-shell.pip-mode .ping-hint { display: none; }
+
+  /* ==================== TACTICAL PING OVERLAY ==================== */
+  .ping-marker {
+    position: absolute; z-index: 12; pointer-events: none;
+    transform: translate(-50%, -50%);
+    animation: pingFade 2.5s var(--ease-out) forwards;
+  }
+  .ping-ring {
+    position: absolute; left: 50%; top: 50%;
+    width: 52px; height: 52px; border-radius: 50%;
+    border: 2px solid var(--coral);
+    transform: translate(-50%, -50%) scale(0.25);
+    animation: pingExpand 0.9s var(--ease-out) 2;
+  }
+  .ping-core {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--coral); border: 2px solid #fff;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.6);
+    animation: pingPop 260ms var(--ease-spring);
+  }
+  .ping-tag {
+    position: absolute; left: 50%; top: -32px; transform: translateX(-50%);
+    padding: 5px 10px; border-radius: 999px; white-space: nowrap;
+    background: rgba(12, 14, 20, 0.88); backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 69, 58, 0.48);
+    font-size: 11px; font-weight: 600; color: #fff;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+  }
+  @keyframes pingPop {
+    0% { transform: scale(0.2); }
+    70% { transform: scale(1.25); }
+    100% { transform: scale(1); }
+  }
+  @keyframes pingExpand {
+    0% { transform: translate(-50%, -50%) scale(0.22); opacity: 0.95; }
+    100% { transform: translate(-50%, -50%) scale(1.35); opacity: 0; }
+  }
+  @keyframes pingFade {
+    0%, 78% { opacity: 1; }
+    100% { opacity: 0; }
+  }
+
+  /* ==================== SELF-PREVIEW MINI CARD ==================== */
+  .self-preview {
+    position: absolute; right: 16px; bottom: 82px; z-index: 15;
+    width: 212px; height: 120px; border-radius: 14px; overflow: hidden;
+    border: 1px solid var(--hairline-strong);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
+    background: #0e1118;
+    animation: cardIn 220ms var(--ease-spring);
+  }
+  body.native-transparent .self-preview { background: transparent; }
+  .app-shell.pip-mode .self-preview { display: none; }
+  .self-preview canvas { width: 100%; height: 100%; display: block; }
+
+  /* Error banner & connecting state */
+  .error-banner {
+    position: absolute; top: 52px; left: 50%; transform: translateX(-50%); z-index: 40;
+    max-width: min(460px, calc(100% - 32px));
+    padding: 8px 14px; border-radius: 11px;
+    background: rgba(34, 16, 18, 0.92); backdrop-filter: blur(20px);
+    border: 1px solid var(--coral-border); color: var(--coral-ink);
+    font-size: 12.5px; font-weight: 500;
+    display: none; align-items: center; gap: 10px; cursor: pointer;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  }
+  .error-banner.show { display: inline-flex; }
+
+  /* Native frameless 8-edge resize handles */
+  .resize-edge { position: fixed; z-index: 90; display: none; }
+  body.native-transparent .resize-edge { display: block; }
+  .resize-edge[data-resize="n"]  { top: 0; left: 6px; right: 6px; height: 5px; cursor: ns-resize; }
+  .resize-edge[data-resize="s"]  { bottom: 0; left: 6px; right: 6px; height: 5px; cursor: ns-resize; }
+  .resize-edge[data-resize="w"]  { left: 0; top: 6px; bottom: 6px; width: 5px; cursor: ew-resize; }
+  .resize-edge[data-resize="e"]  { right: 0; top: 6px; bottom: 6px; width: 5px; cursor: ew-resize; }
+  .resize-edge[data-resize="nw"] { top: 0; left: 0; width: 8px; height: 8px; cursor: nwse-resize; }
+  .resize-edge[data-resize="ne"] { top: 0; right: 0; width: 8px; height: 8px; cursor: nesw-resize; }
+  .resize-edge[data-resize="sw"] { bottom: 0; left: 0; width: 8px; height: 8px; cursor: nesw-resize; }
+  .resize-edge[data-resize="se"] { bottom: 0; right: 0; width: 8px; height: 8px; cursor: nwse-resize; }
+
+  .source-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .tile-waiting {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    gap: 8px; font-size: 12.5px; color: var(--secondary); background: rgba(11, 13, 18, 0.9);
+  }
+  .self-preview-bar {
+    position: absolute; inset: auto 8px 8px 8px;
+    padding: 8px 10px; border-radius: 9px;
+    background: rgba(9, 11, 16, 0.82); backdrop-filter: blur(14px);
+    border: 1px solid rgba(245, 247, 250, 0.1);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; font-variant-numeric: tabular-nums;
+  }
+  .self-preview-bar .left { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+  .self-preview-bar .right { font-family: var(--mono); color: var(--secondary); font-size: 11px; }
+
+  /* ==================== FLOATING CAPSULE DOCK ==================== */
+  .dock-anchor {
+    position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
+    z-index: 25; display: flex; flex-direction: column; align-items: center; gap: 10px;
+  }
+  .app-shell.pip-mode .dock-anchor { display: none; }
+
+  .dock {
+    height: 54px; padding: 7px; border-radius: 18px;
+    display: flex; align-items: center; gap: 4px;
+    transition: width 240ms var(--ease-spring), height 240ms var(--ease-spring);
+  }
+  .dock.mixer-open { height: 68px; padding: 8px; gap: 6px; }
+
+  .share-cta {
+    height: 40px; padding: 0 13px; border-radius: 12px; border: 0;
+    background: var(--ink); color: var(--dark-ink);
+    font-family: var(--font); font-size: 13px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 8px; cursor: pointer;
+    transition: background 140ms ease, transform 110ms var(--ease-spring);
+    white-space: nowrap;
+  }
+  .share-cta:hover { background: #fff; }
+  .share-cta:active { transform: scale(0.97); }
+  .share-cta .keycap {
+    padding: 3px 7px; border-radius: 6px; font-family: var(--mono); font-size: 11px;
+    background: rgba(7, 8, 10, 0.12); color: var(--dark-ink);
+  }
+  .share-cta.live {
+    background: var(--coral-soft); color: var(--coral-ink);
+    border: 1px solid var(--coral-border);
+  }
+  .share-cta.live:hover { background: rgba(255, 69, 58, 0.22); }
+  .share-cta.live .keycap { background: rgba(245, 247, 250, 0.12); color: var(--coral-ink); }
+
+  .dock-div { width: 1px; height: 22px; background: var(--hairline-strong); margin: 0 4px; }
+
+  .dock-btn {
+    height: 40px; padding: 0 12px; border-radius: 12px; border: 1px solid transparent;
+    background: transparent; color: var(--secondary);
+    font-family: var(--font); font-size: 12.5px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 7px; cursor: pointer;
+    transition: background 140ms var(--ease-out), color 140ms ease, border-color 140ms ease, transform 100ms ease;
+    white-space: nowrap;
+  }
+  .dock-btn:hover { background: rgba(245, 247, 250, 0.075); color: var(--ink); }
+  .dock-btn:active { transform: scale(0.97); }
+  .dock-btn.active {
+    background: rgba(245, 247, 250, 0.1); border-color: var(--hairline-strong); color: var(--ink);
+  }
+  .dock-btn.mint {
+    background: var(--mint-soft); border-color: var(--mint-border); color: var(--ink);
+  }
+  .dock-btn.mint svg { color: var(--mint); }
+  .dock-btn .source-name { max-width: 146px; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
+
+  /* In-place Mixer slots */
+  .mixer-tracks { display: flex; align-items: center; gap: 8px; padding: 0 4px; }
+  .mixer-slot {
+    width: 180px; padding: 8px 12px; border-radius: 11px;
+    background: rgba(245, 247, 250, 0.03); border: 1px solid var(--hairline-soft);
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .mixer-top { display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
+  .mixer-top .pct { font-family: var(--mono); font-size: 11px; color: var(--secondary); font-variant-numeric: tabular-nums; }
+  .mixer-bot { display: flex; align-items: center; gap: 6px; }
+  .mixer-bot .vol-range { flex: 1; width: auto; }
+
+  /* ==================== POPOVERS (SOURCE THUMBNAILS & QUALITY) ==================== */
+  .popover {
+    border-radius: 18px; padding: 14px;
+    animation: popUp 200ms var(--ease-spring);
+  }
+  @keyframes popUp {
+    from { opacity: 0; transform: translateY(8px) scale(0.97); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .pop-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 4px 10px 4px;
+  }
+  .pop-title { font-size: 12.5px; font-weight: 600; color: var(--secondary); }
+
+  /* Visual Window Picker Grid */
+  .source-grid {
+    width: 468px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+  }
+  .source-card {
+    border-radius: 13px; overflow: hidden; cursor: pointer;
+    background: rgba(245, 247, 250, 0.03);
+    border: 1px solid var(--hairline);
+    text-align: left; color: var(--ink); font-family: var(--font);
+    transition: border-color 140ms ease, transform 140ms var(--ease-spring), background 140ms ease;
+  }
+  .source-card:hover { border-color: var(--hairline-strong); transform: translateY(-2px); background: rgba(245, 247, 250, 0.05); }
+  .source-card.selected { border-color: var(--mint-border); box-shadow: 0 0 0 1px var(--mint-border); }
+  .source-thumb {
+    position: relative; width: 100%; aspect-ratio: 16 / 9; background: #0c0e14; overflow: hidden;
+  }
+  .source-thumb canvas { width: 100%; height: 100%; display: block; }
+  .source-tag {
+    position: absolute; top: 8px; left: 8px;
+    padding: 4px 9px; border-radius: 999px;
+    background: rgba(7, 8, 10, 0.76); backdrop-filter: blur(10px);
+    border: 1px solid rgba(245, 247, 250, 0.12);
+    font-size: 11px; font-weight: 600; color: var(--mint);
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .source-info {
+    padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .source-title { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .source-exe { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+  /* Quality Popover */
+  .quality-list { width: 224px; display: flex; flex-direction: column; gap: 4px; }
+  .quality-row {
+    width: 100%; padding: 9px 11px; border-radius: 11px; border: 1px solid transparent;
+    background: transparent; color: var(--secondary); font-family: var(--font);
+    display: flex; align-items: center; justify-content: space-between; cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .quality-row:hover { background: rgba(245, 247, 250, 0.06); color: var(--ink); }
+  .quality-row.selected { background: var(--raised); border-color: var(--hairline-strong); color: var(--ink); }
+  .q-main { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .q-badge {
+    font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px;
+    background: var(--mint-soft); color: var(--mint);
+  }
+  .q-rate { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+  /* ==================== MINI-PIP HOVER OVERLAY ==================== */
+  .pip-overlay {
+    display: none; position: absolute; inset: 0; z-index: 20;
+    pointer-events: none;
+  }
+  .app-shell.pip-mode .pip-overlay { display: block; }
+  .pip-bar {
+    position: absolute; top: 10px; left: 10px; right: 10px;
+    height: 38px; padding: 0 10px 0 14px; border-radius: 11px;
+    background: rgba(10, 12, 18, 0.82); backdrop-filter: blur(20px);
+    border: 1px solid rgba(245, 247, 250, 0.12);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    opacity: 0; transition: opacity 160ms ease; pointer-events: auto;
+  }
+  .app-shell.pip-mode:hover .pip-bar, .app-shell.pip-mode .pip-bar.show { opacity: 1; }
+  .pip-peers { display: flex; align-items: center; gap: 4px; }
+  .pip-peer-btn {
+    padding: 5px 10px; border-radius: 7px; border: 0;
+    background: transparent; color: var(--secondary); font-family: var(--font);
+    font-size: 11.5px; font-weight: 500; cursor: pointer;
+  }
+  .pip-peer-btn.active { background: rgba(245, 247, 250, 0.14); color: var(--ink); }
+  .pip-right { display: flex; align-items: center; gap: 8px; }
+  .pip-opacity-label { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+</style>
+</head>
+<body class="demo-mode">
+
+<!-- Standalone Preview Controls (stripped/hidden inside real WebView2) -->
+<div class="demo-switcher" id="demoSwitcher">
+  <button class="demo-chip" data-scene="lobby">로비 (고정 스쿼드)</button>
+  <button class="demo-chip" data-scene="waiting">대기실</button>
+  <button class="demo-chip active" data-scene="live">3인 라이브</button>
+  <button class="demo-chip" data-scene="source">창 선택 썸네일</button>
+  <button class="demo-chip" data-scene="mixer">믹서</button>
+  <button class="demo-chip" data-scene="pip">미니 PIP (F10)</button>
+  <span class="demo-hint">영상 위 우클릭 → 전술 핑 테스트</span>
+</div>
+
+<div class="app-shell" id="appShell">
+  <!-- Titlebar -->
+  <header class="titlebar" id="titlebar">
+    <div class="tb-left" id="tbLeft"></div>
+    <div class="tb-right">
+      <div class="tb-actions" id="tbActions"></div>
+      <div class="win-controls">
+        <button class="win-btn" data-action="minimize" title="최소화">
+          <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M1 5.5H10" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+        <button class="win-btn" data-action="maximize" title="최대화">
+          <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><rect x="1.5" y="1.5" width="8" height="8" rx="1.2" stroke="currentColor" stroke-width="1.15"/></svg>
+        </button>
+        <button class="win-btn close" data-action="close" title="닫기">
+          <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M1.8 1.8L9.2 9.2M9.2 1.8L1.8 9.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace" id="workspace">
+    <div class="ambient-glow" id="ambientGlow"></div>
+    <div class="error-banner" id="errorBanner" title="클릭하여 닫기"></div>
+    <div id="stageRoot" style="display:flex;flex:1;min-height:0;width:100%;position:relative;z-index:1;"></div>
+
+    <!-- Self-Preview Floating Mini Card -->
+    <div class="self-preview" id="selfPreview" style="display:none;">
+      <canvas id="selfCanvas" width="320" height="180"></canvas>
+      <div class="self-preview-bar">
+        <span class="left"><span class="dot coral pulse"></span>내 화면</span>
+        <span class="right" id="selfStats">1440p60 · 13.8M</span>
+      </div>
+    </div>
+
+    <!-- Mini-PIP Hover Bar -->
+    <div class="pip-overlay">
+      <div class="pip-bar show" id="pipBar">
+        <div class="pip-peers" id="pipPeers"></div>
+        <div class="pip-right">
+          <span class="pip-opacity-label" id="pipOpLabel">95%</span>
+          <input class="vol-range" id="pipOpRange" type="range" min="45" max="100" value="95" style="width:52px;" />
+          <button class="ghost-btn" id="pipExitBtn" style="height:28px;padding:0 10px;font-size:11.5px;">전체 복귀</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Floating Glass Capsule Dock + Popovers -->
+    <div class="dock-anchor" id="dockAnchor" style="display:none;">
+      <div id="popoverSlot"></div>
+      <div class="dock glass" id="dockBar"></div>
+    </div>
+  </main>
+  <div class="resize-edge" data-resize="n"></div>
+  <div class="resize-edge" data-resize="s"></div>
+  <div class="resize-edge" data-resize="w"></div>
+  <div class="resize-edge" data-resize="e"></div>
+  <div class="resize-edge" data-resize="nw"></div>
+  <div class="resize-edge" data-resize="ne"></div>
+  <div class="resize-edge" data-resize="sw"></div>
+  <div class="resize-edge" data-resize="se"></div>
+</div>
+
+<script>
+(() => {
+  // Detect native wry WebView2 host vs standalone browser preview
+  const isNative = Boolean(window.ipc && typeof window.ipc.postMessage === "function");
+  if (isNative) {
+    document.body.classList.remove("demo-mode");
+    document.body.classList.add("native-transparent");
+  }
+
+  function postAction(type, payload = {}) {
+    if (isNative) {
+      window.ipc.postMessage(JSON.stringify({ type, ...payload }));
+    }
+  }
+
+  const ICONS = {
+    brand: `<svg width="18" height="18" viewBox="0 0 18 18" fill="none">
+      <rect x="2" y="3" width="9.5" height="7.5" rx="2.2" stroke="rgba(245,247,250,0.45)" stroke-width="1.35"/>
+      <rect x="6.5" y="7.5" width="9.5" height="7.5" rx="2.2" fill="#F5F7FA"/>
+    </svg>`,
+    copy: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="5.5" y="5.5" width="8" height="8" rx="1.8" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 5.5V3.8A1.3 1.3 0 0 0 9.2 2.5H3.8A1.3 1.3 0 0 0 2.5 3.8v5.4a1.3 1.3 0 0 0 1.3 1.3h1.7" stroke="currentColor" stroke-width="1.4"/></svg>`,
+    check: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3.2 8.4L6.4 11.6L12.8 4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    leave: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M6.5 2.8H4.2A1.7 1.7 0 0 0 2.5 4.5v7a1.7 1.7 0 0 0 1.7 1.7h2.3M10.5 5.2L13.5 8L10.5 10.8M6 8h7.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    pip: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" stroke-width="1.35"/><rect x="8.2" y="7.8" width="4.3" height="3.2" rx="0.9" fill="currentColor"/></svg>`,
+    monitor: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="2" y="2.6" width="12" height="8.6" rx="1.8" stroke="currentColor" stroke-width="1.35"/><path d="M5.5 13.4h5M8 11.2v2.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`,
+    chevron: `<svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    speakerOn: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.5 6.2h2.4L8.2 3.4v9.2L4.9 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M10.8 5.8a3.2 3.2 0 0 1 0 4.4M12.7 4.1a5.5 5.5 0 0 1 0 7.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`,
+    speakerOff: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.5 6.2h2.4L8.2 3.4v9.2L4.9 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M10.6 6.2L14 9.8M14 6.2L10.6 9.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`,
+    mixer: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.5 4.2h11M2.5 8h11M2.5 11.8h11" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/><circle cx="6" cy="4.2" r="1.6" fill="currentColor"/><circle cx="10.6" cy="8" r="1.6" fill="currentColor"/><circle cx="7.2" cy="11.8" r="1.6" fill="currentColor"/></svg>`,
+    eye: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M1.8 8s2.3-4 6.2-4 6.2 4 6.2 4-2.3 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.8" stroke="currentColor" stroke-width="1.3"/></svg>`,
+    pause: `<svg width="12" height="12" viewBox="0 0 12 12" fill="none"><rect x="2.4" y="2" width="2.4" height="8" rx="0.8" fill="currentColor"/><rect x="7.2" y="2" width="2.4" height="8" rx="0.8" fill="currentColor"/></svg>`,
+    play: `<svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M3 2.2L10 6L3 9.8V2.2Z" fill="currentColor"/></svg>`,
+    expand: `<svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M7.5 1.8h2.7v2.7M10.2 1.8L6.8 5.2M4.5 10.2H1.8V7.5M1.8 10.2L5.2 6.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    grid: `<svg width="12" height="12" viewBox="0 0 12 12" fill="none"><rect x="1.8" y="1.8" width="3.5" height="3.5" rx="0.8" fill="currentColor"/><rect x="6.7" y="1.8" width="3.5" height="3.5" rx="0.8" fill="currentColor"/><rect x="1.8" y="6.7" width="3.5" height="3.5" rx="0.8" fill="currentColor"/><rect x="6.7" y="6.7" width="3.5" height="3.5" rx="0.8" fill="currentColor"/></svg>`,
+    plus: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 3.2v9.6M3.2 8h9.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`,
+    arrow: `<svg width="13" height="13" viewBox="0 0 14 14" fill="none"><path d="M3 7h8M7.8 3.8L11 7l-3.2 3.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  };
+
+  const PRESETS = [
+    { id: "P720Fps60", label: "720p · 60", rate: "4.5 Mbps", short: "720p60" },
+    { id: "P1080Fps30", label: "1080p · 30", rate: "5.0 Mbps", short: "1080p30" },
+    { id: "P1080Fps60", label: "1080p · 60", rate: "8.5 Mbps", short: "1080p60", tag: "추천" },
+    { id: "P1440Fps60", label: "1440p · 60", rate: "14.0 Mbps", short: "1440p60", tag: "QHD" },
+  ];
+
+  // Application state (hydrated by Rust in WebView2, or interactive demo in browser)
+  const state = {
+    mode: isNative ? "lobby" : "room", // lobby | connecting | room
+    error: "",
+    squadName: "타르코프 고정팟",
+    nickname: "병인",
+    savedSquads: [
+      { id: "sq-1", name: "타르코프 고정팟", role: "방장", membersOnline: 3, lastUsed: "방금 전", live: true },
+      { id: "sq-2", name: "주말 배그 스쿼드", role: "팀원", membersOnline: 0, lastUsed: "어제", live: false },
+    ],
+    joinDrawerOpen: false,
+    live: true,
+    preset: "P1440Fps60",
+    bitrateMbps: "13.8",
+    gameAudio: true,
+    selfPreview: true,
+    copied: false,
+    dockMode: "share", // share | source | quality | mixer
+    focusedPeerId: null,
+    pipMode: false,
+    pipPeerId: "minsu",
+    pipOpacity: 95,
+    selectedWindowId: 1,
+    windows: [
+      { id: 1, title: "EscapeFromTarkov", exe: "EscapeFromTarkov.exe", game: true, theme: "customs" },
+      { id: 2, title: "VALORANT", exe: "VALORANT-Win64.exe", game: true, theme: "labs" },
+      { id: 3, title: "Tarkov Map · Customs", exe: "msedge.exe", game: false, theme: "map" },
+      { id: 4, title: "Discord", exe: "Discord.exe", game: false, theme: "streets" },
+    ],
+    peers: [
+      { id: "minsu", name: "민수", rtt: 11, fps: 60, res: "1440p", volume: 80, muted: false, paused: false, videoLive: true, theme: "customs" },
+      { id: "jihun", name: "지훈", rtt: 15, fps: 60, res: "1080p", volume: 100, muted: false, paused: false, videoLive: true, theme: "streets" },
+      { id: "hyunwoo", name: "현우", rtt: 19, fps: 60, res: "1440p", volume: 55, muted: false, paused: false, videoLive: true, theme: "labs" },
+    ],
+    pings: [], // { id, peerId, nx, ny, author }
+  };
+
+  function currentPreset() {
+    return PRESETS.find(p => p.id === state.preset) || PRESETS[2];
+  }
+
+  function paintScene(canvas, theme, t = 0) {
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width, h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    if (theme === "customs") {
+      const g = ctx.createLinearGradient(0, 0, 0, h);
+      g.addColorStop(0, "#1c2620"); g.addColorStop(0.62, "#2f3d30"); g.addColorStop(1, "#0d100e");
+      ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+      // Industrial warehouse silhouette + warm dusk glow
+      const sun = ctx.createRadialGradient(w * 0.72, h * 0.42, 4, w * 0.72, h * 0.42, w * 0.35);
+      sun.addColorStop(0, "rgba(195, 210, 175, 0.25)"); sun.addColorStop(1, "transparent");
+      ctx.fillStyle = sun; ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = "#101612";
+      ctx.beginPath(); ctx.moveTo(0, h * 0.52); ctx.lineTo(w * 0.24, h * 0.32); ctx.lineTo(w * 0.46, h * 0.52);
+      ctx.lineTo(w * 0.46, h); ctx.lineTo(0, h); ctx.closePath(); ctx.fill();
+      ctx.fillRect(w * 0.58, h * 0.22, w * 0.025, h * 0.55);
+      ctx.fillRect(w * 0.64, h * 0.3, w * 0.02, h * 0.48);
+      ctx.fillRect(w * 0.74, h * 0.46, w * 0.26, h * 0.54);
+      // Lit warehouse windows
+      ctx.fillStyle = "rgba(218, 196, 132, 0.55)";
+      for (let i = 0; i < 9; i++) ctx.fillRect(w * (0.04 + i * 0.044), h * 0.54, w * 0.028, h * 0.036);
+      // Subtle sniper HUD reticle
+      ctx.strokeStyle = "rgba(245, 247, 250, 0.14)"; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(w * 0.5 - 14, h * 0.5); ctx.lineTo(w * 0.5 + 14, h * 0.5);
+      ctx.moveTo(w * 0.5, h * 0.5 - 14); ctx.lineTo(w * 0.5, h * 0.5 + 14); ctx.stroke();
+    } else if (theme === "streets") {
+      const g = ctx.createLinearGradient(0, 0, 0, h);
+      g.addColorStop(0, "#1d2238"); g.addColorStop(0.58, "#393855"); g.addColorStop(1, "#0b0e17");
+      ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+      const glow = ctx.createRadialGradient(w * 0.52, h * 0.6, 2, w * 0.52, h * 0.6, w * 0.28);
+      glow.addColorStop(0, "rgba(235, 132, 58, 0.78)"); glow.addColorStop(1, "transparent");
+      ctx.fillStyle = glow; ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = "#101320";
+      ctx.beginPath(); ctx.moveTo(0, h * 0.2); ctx.lineTo(w * 0.44, h * 0.56); ctx.lineTo(w * 0.44, h); ctx.lineTo(0, h); ctx.closePath(); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(w, h * 0.18); ctx.lineTo(w * 0.58, h * 0.56); ctx.lineTo(w * 0.58, h); ctx.lineTo(w, h); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = "rgba(244, 174, 82, 0.78)";
+      for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) {
+        ctx.fillRect(w * (0.07 + c * 0.065), h * (0.42 + r * 0.065 + c * 0.03), w * 0.025, h * 0.036);
+        ctx.fillRect(w * (0.68 + c * 0.065), h * (0.50 + r * 0.06 - c * 0.035), w * 0.025, h * 0.036);
+      }
+    } else if (theme === "map") {
+      ctx.fillStyle = "#10141c"; ctx.fillRect(0, 0, w, h);
+      ctx.strokeStyle = "rgba(63, 207, 142, 0.16)"; ctx.lineWidth = 1;
+      for (let x = 0; x < w; x += 28) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+      for (let y = 0; y < h; y += 28) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+      ctx.strokeStyle = "rgba(245, 247, 250, 0.35)"; ctx.lineWidth = 2;
+      ctx.strokeRect(w * 0.18, h * 0.25, w * 0.28, h * 0.32);
+      ctx.strokeRect(w * 0.54, h * 0.34, w * 0.28, h * 0.38);
+      ctx.fillStyle = "#3fcf8e"; ctx.beginPath(); ctx.arc(w * 0.32, h * 0.41, 4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#ff453a"; ctx.beginPath(); ctx.arc(w * 0.68, h * 0.52, 4, 0, Math.PI * 2); ctx.fill();
+    } else {
+      // Labs steel corridor
+      const g = ctx.createRadialGradient(w * 0.5, h * 0.5, 4, w * 0.5, h * 0.5, w * 0.6);
+      g.addColorStop(0, "#243547"); g.addColorStop(1, "#090d14");
+      ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+      for (let i = 1; i <= 7; i++) {
+        const s = i / 7;
+        const rw = w * s, rh = h * s;
+        ctx.strokeStyle = `rgba(140, 185, 225, ${0.08 + s * 0.14})`;
+        ctx.lineWidth = 1.4;
+        ctx.strokeRect((w - rw) * 0.5, (h - rh) * 0.5, rw, rh);
+        ctx.fillStyle = `rgba(165, 210, 248, ${0.12 + s * 0.24})`;
+        ctx.fillRect(w * 0.5 - rw * 0.16, (h - rh) * 0.5 + 3, rw * 0.32, Math.max(2, rh * 0.045));
+      }
+    }
+    // Vignette
+    const v = ctx.createRadialGradient(w * 0.5, h * 0.5, w * 0.22, w * 0.5, h * 0.5, w * 0.72);
+    v.addColorStop(0, "transparent"); v.addColorStop(1, "rgba(0, 0, 0, 0.42)");
+    ctx.fillStyle = v; ctx.fillRect(0, 0, w, h);
+  }
+
+  function firePing(peerId, nx, ny, author = state.nickname) {
+    const id = Date.now() + Math.random();
+    state.pings.push({ id, peerId, nx, ny, author });
+    postAction("ping", { peerId, nx, ny });
+    mountPingEl({ id, peerId, nx, ny, author });
+    setTimeout(() => {
+      state.pings = state.pings.filter(p => p.id !== id);
+      const el = document.querySelector(`[data-ping-id="${id}"]`);
+      if (el) el.remove();
+    }, 2550);
+  }
+
+  function mountPingEl(ping) {
+    const tile = document.querySelector(`.tile[data-peer-id="${ping.peerId}"]`);
+    if (!tile) return;
+    const el = document.createElement("div");
+    el.className = "ping-marker";
+    el.dataset.pingId = ping.id;
+    el.style.left = `${(ping.nx * 100).toFixed(2)}%`;
+    el.style.top = `${(ping.ny * 100).toFixed(2)}%`;
+    el.innerHTML = `<div class="ping-ring"></div><div class="ping-core"></div><div class="ping-tag">${ping.author}</div>`;
+    tile.appendChild(el);
+  }
+
+  function renderTitlebar() {
+    const left = document.getElementById("tbLeft");
+    const acts = document.getElementById("tbActions");
+    const p = currentPreset();
+    if (state.mode === "lobby") {
+      left.innerHTML = `<div class="brand">${ICONS.brand}<span class="brand-name">HangGangView</span></div>`;
+      acts.innerHTML = "";
+      return;
+    }
+    const members = 1 + state.peers.length;
+    left.innerHTML = `
+      <div class="brand">${ICONS.brand}<span class="brand-name">HangGangView</span></div>
+      <span class="tb-sep"></span>
+      <div class="tb-status"><span class="dot mint"></span><span>${state.squadName} · ${members} / 4</span></div>
+      ${state.live ? `
+        <span class="tb-sep"></span>
+        <div class="tb-status live"><span class="dot coral pulse"></span><span>공유 중</span><span class="sub">${p.short} · ${state.bitrateMbps}M</span></div>
+      ` : ""}
+    `;
+    acts.innerHTML = `
+      <button class="ghost-btn icon-only" id="btnPip" title="항상 위 미니 PIP (F10)">${ICONS.pip}</button>
+      <button class="ghost-btn ${state.copied ? "copied" : ""}" id="btnCopy">
+        ${state.copied ? ICONS.check : ICONS.copy}<span>${state.copied ? "복사됨" : "초대 복사"}</span>
+      </button>
+      <button class="ghost-btn danger" id="btnLeave">${ICONS.leave}<span>나가기</span></button>
+    `;
+    document.getElementById("btnPip").onclick = () => {
+      state.pipMode = !state.pipMode;
+      render();
+      postAction("togglePip", { enabled: state.pipMode });
+    };
+    document.getElementById("btnCopy").onclick = () => {
+      state.copied = true; renderTitlebar(); postAction("copyInvite");
+      setTimeout(() => { state.copied = false; renderTitlebar(); }, 2200);
+    };
+    document.getElementById("btnLeave").onclick = () => {
+      state.mode = "lobby"; state.dockMode = "share"; state.pipMode = false;
+      render(); postAction("leave");
+    };
+  }
+
+  function renderLobby() {
+    const root = document.getElementById("stageRoot");
+    if (state.mode === "connecting") {
+      root.innerHTML = `
+        <div class="lobby-wrap">
+          <section class="lobby-card glass" style="align-items:center;text-align:center;gap:20px;max-width:360px;">
+            <div style="display:flex;align-items:center;gap:10px;font-size:15px;font-weight:600;">
+              <span class="dot mint pulse"></span><span>스쿼드 연결 중…</span>
+            </div>
+            <button class="btn-tonal" id="btnCancelConn" style="width:100%;">취소</button>
+          </section>
+        </div>
+      `;
+      document.getElementById("btnCancelConn").onclick = () => postAction("leave");
+      return;
+    }
+    const initChar = (state.nickname.trim()[0] || "?").toUpperCase();
+    root.innerHTML = `
+      <div class="lobby-wrap">
+        <section class="lobby-card glass">
+          <div class="lobby-head">
+            <div class="lobby-brand">
+              <div class="brand-emblem">${ICONS.brand}</div>
+              <h1 class="lobby-title">HangGangView</h1>
+            </div>
+            <label class="nick-pill" title="닉네임 변경">
+              <span class="nick-avatar">${initChar}</span>
+              <input class="nick-input" id="nickInput" maxlength="16" value="${state.nickname}" />
+            </label>
+          </div>
+
+          <div class="squad-section">
+            <div class="section-label">
+              <span>저장된 스쿼드</span>
+              <span>원클릭 재접속</span>
+            </div>
+            <div class="squad-list">
+              ${state.savedSquads.map(s => `
+                <button class="squad-row ${s.live ? "live" : ""}" data-squad="${s.id}">
+                  <div class="squad-badge">${s.name[0]}</div>
+                  <div class="squad-meta">
+                    <div class="squad-name">${s.name}</div>
+                    <div class="squad-sub">
+                      <span class="dot ${s.live ? "mint" : ""}"></span>
+                      <span>${s.live ? `${s.membersOnline}명 접속 중` : s.lastUsed}</span>
+                      <span>·</span>
+                      <span>${s.role}</span>
+                    </div>
+                  </div>
+                  <span class="squad-go">입장 ${ICONS.arrow}</span>
+                </button>
+              `).join("")}
+            </div>
+          </div>
+
+          <div class="lobby-actions">
+            <button class="btn-primary" id="btnHostNew">${ICONS.plus}<span>새 스쿼드 만들기</span></button>
+            <button class="btn-tonal" id="btnToggleJoin"><span>초대 코드로 합류</span></button>
+          </div>
+
+          <div class="join-drawer ${state.joinDrawerOpen ? "open" : ""}" id="joinDrawer">
+            <input class="code-input" id="inviteInput" placeholder="HGV1- 초대 코드 붙여넣기 (최초 1회만)" />
+            <button class="btn-primary" id="btnJoinSubmit" style="height:42px;padding:0 18px;">입장</button>
+          </div>
+        </section>
+      </div>
+    `;
+    document.getElementById("nickInput").oninput = e => {
+      state.nickname = e.target.value;
+      postAction("updateNickname", { nickname: state.nickname });
+    };
+    document.querySelectorAll(".squad-row").forEach(btn => {
+      btn.onclick = () => {
+        const sq = state.savedSquads.find(x => x.id === btn.dataset.squad);
+        state.squadName = sq ? sq.name : "스쿼드";
+        state.mode = "room";
+        state.peers.forEach(p => { p.videoLive = true; });
+        render();
+        postAction("rejoinSquad", { id: btn.dataset.squad });
+      };
+    });
+    document.getElementById("btnHostNew").onclick = () => {
+      if (isNative) { postAction("hostNew", { squadName: "" }); return; }
+      state.squadName = "새 스쿼드";
+      state.mode = "room";
+      state.peers.forEach(p => { p.videoLive = false; });
+      state.live = false;
+      render();
+    };
+    document.getElementById("btnToggleJoin").onclick = () => {
+      state.joinDrawerOpen = !state.joinDrawerOpen;
+      const drawer = document.getElementById("joinDrawer");
+      drawer.classList.toggle("open", state.joinDrawerOpen);
+      if (state.joinDrawerOpen) setTimeout(() => document.getElementById("inviteInput")?.focus(), 80);
+    };
+    const submitJoin = () => {
+      const ticket = document.getElementById("inviteInput").value.trim();
+      if (!ticket) return;
+      state.joinDrawerOpen = false;
+      if (isNative) { postAction("join", { ticket }); return; }
+      state.mode = "room"; render();
+    };
+    document.getElementById("btnJoinSubmit").onclick = submitJoin;
+    document.getElementById("inviteInput").onkeydown = e => { if (e.key === "Enter") submitJoin(); };
+  }
+
+  function renderStage() {
+    const root = document.getElementById("stageRoot");
+    const visiblePeers = state.peers.filter(p => p.videoLive && !p.paused);
+    const showPeers = state.focusedPeerId
+      ? visiblePeers.filter(p => p.id === state.focusedPeerId)
+      : visiblePeers;
+
+    if (showPeers.length === 0) {
+      const seats = [
+        { self: true, name: `${state.nickname} · 나`, status: state.live ? "공유 중" : "대기 중", dot: state.live ? "coral pulse" : "mint" },
+        ...state.peers.slice(0, 3).map(p => ({ name: p.name, status: `${p.rtt}ms`, dot: "mint" })),
+      ];
+      while (seats.length < 4) seats.push({ empty: true });
+      root.innerHTML = `
+        <div class="stage">
+          <div class="waiting-wrap">
+            <div class="seat-grid">
+              ${seats.map((s, idx) => s.empty ? `
+                <button class="seat-card empty" data-copy-seat="${idx}">
+                  ${ICONS.plus}
+                  <span style="font-size:12px;font-weight:500;">초대</span>
+                </button>
+              ` : `
+                <div class="seat-card occupied">
+                  <div class="seat-avatar">${s.name[0]}</div>
+                  <div class="seat-name">${s.name}</div>
+                  <div class="seat-state"><span class="dot ${s.dot}"></span>${s.status}</div>
+                </div>
+              `).join("")}
+            </div>
+            <div class="waiting-copy">
+              <div class="waiting-title">공유 중인 화면이 없습니다</div>
+              <div class="waiting-sub">창을 고르거나 <span class="kbd">F9</span> 키로 바로 공유를 시작하세요</div>
+            </div>
+          </div>
+        </div>
+      `;
+      root.querySelectorAll("[data-copy-seat]").forEach(btn => {
+        btn.onclick = () => {
+          state.copied = true; renderTitlebar(); postAction("copyInvite");
+          btn.innerHTML = `<span style="color:var(--mint)">${ICONS.check}</span><span style="font-size:12px;color:var(--mint)">복사됨</span>`;
+          setTimeout(() => { state.copied = false; render(); }, 1800);
+        };
+      });
+      return;
+    }
+
+    const focused = Boolean(state.focusedPeerId);
+    root.innerHTML = `
+      <div class="stage">
+        <div class="tile-grid count-${showPeers.length}">
+          ${showPeers.map(peer => `
+            <div class="tile ${peer.id === state.pipPeerId ? "pip-active" : ""}" data-peer-id="${peer.id}">
+              ${!isNative ? `<canvas class="demo-feed" width="640" height="360" data-theme="${peer.theme || "customs"}"></canvas>` : (peer.ready === false ? `<div class="tile-waiting"><span class="dot"></span><span>연결 중</span></div>` : "")}
+              <div class="peer-pill">
+                <span class="dot mint"></span>
+                <span class="peer-name">${peer.name}</span>
+                <span class="peer-res">${peer.res}</span>
+                <button class="mini-icon-btn ${peer.muted ? "muted" : ""}" data-mute="${peer.id}" title="음소거">
+                  ${peer.muted ? ICONS.speakerOff : ICONS.speakerOn}
+                </button>
+              </div>
+              <div class="tile-hud">
+                <span class="hud-stats">${peer.fps}fps · ${peer.rtt}ms</span>
+                <span class="hud-div"></span>
+                <button class="mini-icon-btn ${peer.muted ? "muted" : ""}" data-mute="${peer.id}">
+                  ${peer.muted ? ICONS.speakerOff : ICONS.speakerOn}
+                </button>
+                <input class="vol-range" type="range" min="0" max="150" value="${peer.volume}" data-vol="${peer.id}" />
+                <button class="mini-icon-btn" data-pause="${peer.id}" title="일시정지">${ICONS.pause}</button>
+                <button class="mini-icon-btn" data-focus="${peer.id}" title="${focused ? "분할 보기" : "단독 확대"}">
+                  ${focused ? ICONS.grid : ICONS.expand}
+                </button>
+              </div>
+              <div class="ping-hint">우클릭으로 전술 핑</div>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    `;
+
+    // Paint demo canvases & bind interactions
+    root.querySelectorAll("canvas.demo-feed").forEach(c => paintScene(c, c.dataset.theme));
+    root.querySelectorAll(".tile").forEach(tile => {
+      const peerId = tile.dataset.peerId;
+      tile.oncontextmenu = e => {
+        e.preventDefault();
+        const r = tile.getBoundingClientRect();
+        firePing(peerId, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+      };
+      tile.onclick = e => {
+        if (e.target.closest(".tile-hud, .peer-pill")) return;
+        if (e.altKey) {
+          const r = tile.getBoundingClientRect();
+          firePing(peerId, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+          return;
+        }
+        if (!state.pipMode) {
+          state.focusedPeerId = state.focusedPeerId === peerId ? null : peerId;
+          render();
+          postAction("toggleFocus", { peerId });
+        }
+      };
+    });
+    root.querySelectorAll("[data-mute]").forEach(btn => {
+      btn.onclick = e => {
+        e.stopPropagation();
+        const p = state.peers.find(x => x.id === btn.dataset.mute);
+        if (p) { p.muted = !p.muted; render(); postAction("mute", { peerId: p.id }); }
+      };
+    });
+    root.querySelectorAll("[data-vol]").forEach(inp => {
+      inp.oninput = e => {
+        e.stopPropagation();
+        const p = state.peers.find(x => x.id === inp.dataset.vol);
+        if (p) { p.volume = Number(e.target.value); styleRange(inp, p.muted); postAction("gain", { peerId: p.id, gain: p.volume / 100 }); }
+      };
+      const p = state.peers.find(x => x.id === inp.dataset.vol);
+      styleRange(inp, p?.muted);
+    });
+    root.querySelectorAll("[data-pause]").forEach(btn => {
+      btn.onclick = e => {
+        e.stopPropagation();
+        const p = state.peers.find(x => x.id === btn.dataset.pause);
+        if (p) { p.paused = !p.paused; render(); postAction("pause", { peerId: p.id }); }
+      };
+    });
+    root.querySelectorAll("[data-focus]").forEach(btn => {
+      btn.onclick = e => {
+        e.stopPropagation();
+        const id = btn.dataset.focus;
+        state.focusedPeerId = state.focusedPeerId === id ? null : id;
+        render(); postAction("toggleFocus", { peerId: id });
+      };
+    });
+  }
+
+  function styleRange(inp, muted) {
+    const pct = ((Number(inp.value) - Number(inp.min)) / (Number(inp.max) - Number(inp.min))) * 100;
+    const fill = muted ? "#687082" : "#3fcf8e";
+    inp.style.background = `linear-gradient(90deg, ${fill} 0%, ${fill} ${pct}%, rgba(245,247,250,0.14) ${pct}%)`;
+  }
+
+  function renderDock() {
+    const anchor = document.getElementById("dockAnchor");
+    const dock = document.getElementById("dockBar");
+    const pop = document.getElementById("popoverSlot");
+    if (state.mode === "lobby") {
+      anchor.style.display = "none";
+      return;
+    }
+    anchor.style.display = "flex";
+    const selWin = state.windows.find(w => w.id === state.selectedWindowId) || state.windows[0];
+    const preset = currentPreset();
+
+    if (state.dockMode === "mixer") {
+      pop.innerHTML = "";
+      dock.className = "dock glass mixer-open";
+      dock.innerHTML = `
+        <button class="share-cta ${state.live ? "live" : ""}" id="dockShare">
+          ${state.live ? `<span class="dot coral pulse"></span><span>중지</span>` : `<span>공유</span>`}
+          <span class="keycap">F9</span>
+        </button>
+        <div class="mixer-tracks">
+          ${state.peers.map(p => `
+            <div class="mixer-slot">
+              <div class="mixer-top">
+                <span style="font-weight:500;">${p.name}</span>
+                <span class="pct">${p.volume}%</span>
+              </div>
+              <div class="mixer-bot">
+                <button class="mini-icon-btn ${p.muted ? "muted" : ""}" data-mx-mute="${p.id}">
+                  ${p.muted ? ICONS.speakerOff : ICONS.speakerOn}
+                </button>
+                <input class="vol-range" type="range" min="0" max="150" value="${p.volume}" data-mx-vol="${p.id}" />
+                <button class="mini-icon-btn" data-mx-pause="${p.id}">
+                  ${p.paused ? ICONS.play : ICONS.pause}
+                </button>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+        <button class="dock-btn" id="dockCloseMixer">닫기</button>
+      `;
+      document.getElementById("dockShare").onclick = toggleShare;
+      document.getElementById("dockCloseMixer").onclick = () => { state.dockMode = "share"; renderDock(); };
+      dock.querySelectorAll("[data-mx-mute]").forEach(b => b.onclick = () => {
+        const p = state.peers.find(x => x.id === b.dataset.mxMute);
+        if (p) { p.muted = !p.muted; render(); }
+      });
+      dock.querySelectorAll("[data-mx-pause]").forEach(b => b.onclick = () => {
+        const p = state.peers.find(x => x.id === b.dataset.mxPause);
+        if (p) { p.paused = !p.paused; render(); }
+      });
+      dock.querySelectorAll("[data-mx-vol]").forEach(inp => {
+        const p = state.peers.find(x => x.id === inp.dataset.mxVol);
+        styleRange(inp, p?.muted);
+        inp.oninput = () => {
+          if (p) {
+            p.volume = Number(inp.value);
+            styleRange(inp, p.muted);
+            inp.closest(".mixer-slot").querySelector(".pct").textContent = `${p.volume}%`;
+          }
+        };
+      });
+      return;
+    }
+
+    dock.className = "dock glass";
+    dock.innerHTML = `
+      <button class="share-cta ${state.live ? "live" : ""}" id="dockShare">
+        ${state.live ? `<span class="dot coral pulse"></span><span>공유 중지</span>` : `<span>공유 시작</span>`}
+        <span class="keycap">F9</span>
+      </button>
+      <span class="dock-div"></span>
+      <button class="dock-btn ${state.dockMode === "source" ? "active" : ""}" id="dockSource">
+        ${ICONS.monitor}<span class="source-name">${selWin.title}</span>${ICONS.chevron}
+      </button>
+      <button class="dock-btn ${state.dockMode === "quality" ? "active" : ""}" id="dockQuality">
+        <span style="font-variant-numeric:tabular-nums;">${preset.label}</span>${ICONS.chevron}
+      </button>
+      <button class="dock-btn ${state.gameAudio ? "mint" : ""}" id="dockAudio">
+        ${state.gameAudio ? ICONS.speakerOn : ICONS.speakerOff}<span>게임음</span>
+      </button>
+      <button class="dock-btn ${state.selfPreview && state.live ? "active" : ""}" id="dockPreview" title="내 화면 프리뷰">
+        ${ICONS.eye}
+      </button>
+      <button class="dock-btn" id="dockMixer">${ICONS.mixer}<span>믹서</span></button>
+    `;
+
+    document.getElementById("dockShare").onclick = toggleShare;
+    document.getElementById("dockSource").onclick = () => {
+      state.dockMode = state.dockMode === "source" ? "share" : "source";
+      if (state.dockMode === "source") postAction("refreshWindows");
+      renderDock();
+    };
+    document.getElementById("dockQuality").onclick = () => { state.dockMode = state.dockMode === "quality" ? "share" : "quality"; renderDock(); };
+    document.getElementById("dockAudio").onclick = () => { state.gameAudio = !state.gameAudio; renderDock(); postAction("toggleAudio"); };
+    document.getElementById("dockPreview").onclick = () => {
+      state.selfPreview = !state.selfPreview;
+      postAction("toggleSelfPreview");
+      renderSelfPreview(); renderDock(); reportTileRects();
+    };
+    document.getElementById("dockMixer").onclick = () => { state.dockMode = "mixer"; renderDock(); };
+
+    // Popovers
+    if (state.dockMode === "source") {
+      pop.innerHTML = `
+        <div class="popover glass">
+          <div class="pop-head">
+            <span class="pop-title">공유할 창 선택</span>
+            <button class="ghost-btn" id="btnRefreshWin" style="height:24px;font-size:11.5px;">새로고침</button>
+          </div>
+          <div class="source-grid">
+            ${state.windows.map(w => `
+              <button class="source-card ${w.id === state.selectedWindowId ? "selected" : ""}" data-win="${w.id}">
+                <div class="source-thumb">
+                  ${w.thumb ? `<img src="${w.thumb}" alt="" />` : (!isNative ? `<canvas width="240" height="135" data-thumb-theme="${w.theme || "customs"}"></canvas>` : "")}
+                  ${w.game ? `<span class="source-tag"><span class="dot mint" style="width:5px;height:5px;"></span>게임</span>` : ""}
+                </div>
+                <div class="source-info">
+                  <div style="min-width:0;">
+                    <div class="source-title">${w.title}</div>
+                    <div class="source-exe">${w.exe}</div>
+                  </div>
+                  ${w.id === state.selectedWindowId ? `<span style="color:var(--mint);">${ICONS.check}</span>` : ""}
+                </div>
+              </button>
+            `).join("")}
+          </div>
+        </div>
+      `;
+      pop.querySelectorAll("[data-thumb-theme]").forEach(c => paintScene(c, c.dataset.thumbTheme));
+      const refBtn = document.getElementById("btnRefreshWin");
+      if (refBtn) refBtn.onclick = () => postAction("refreshWindows");
+      pop.querySelectorAll("[data-win]").forEach(card => {
+        card.onclick = () => {
+          state.selectedWindowId = Number(card.dataset.win);
+          state.dockMode = "share";
+          render();
+          postAction("selectWindow", { hwnd: state.selectedWindowId });
+        };
+      });
+    } else if (state.dockMode === "quality") {
+      pop.innerHTML = `
+        <div class="popover glass">
+          <div class="pop-head"><span class="pop-title">화질 프리셋</span></div>
+          <div class="quality-list">
+            ${PRESETS.map(pr => `
+              <button class="quality-row ${pr.id === state.preset ? "selected" : ""}" data-preset="${pr.id}">
+                <span class="q-main">${pr.label}${pr.tag ? `<span class="q-badge">${pr.tag}</span>` : ""}</span>
+                <span class="q-rate">${pr.rate}</span>
+              </button>
+            `).join("")}
+          </div>
+        </div>
+      `;
+      pop.querySelectorAll("[data-preset]").forEach(row => {
+        row.onclick = () => {
+          state.preset = row.dataset.preset;
+          state.bitrateMbps = state.preset === "P1440Fps60" ? "13.8" : state.preset === "P1080Fps60" ? "8.4" : "4.8";
+          state.dockMode = "share";
+          render();
+          postAction("setQuality", { preset: state.preset });
+        };
+      });
+    } else {
+      pop.innerHTML = "";
+    }
+  }
+
+  function renderSelfPreview() {
+    const el = document.getElementById("selfPreview");
+    const show = state.mode === "room" && state.live && state.selfPreview && !state.pipMode;
+    el.style.display = show ? "block" : "none";
+    if (show) {
+      const selfCanvas = document.getElementById("selfCanvas");
+      if (isNative) {
+        selfCanvas.style.display = "none";
+      } else {
+        selfCanvas.style.display = "block";
+        const selWin = state.windows.find(w => w.id === state.selectedWindowId) || state.windows[0];
+        if (selWin) paintScene(selfCanvas, selWin.theme || "customs");
+      }
+      document.getElementById("selfStats").textContent = `${currentPreset().short} · ${state.bitrateMbps}M`;
+    }
+  }
+
+  function renderPip() {
+    const shell = document.getElementById("appShell");
+    shell.classList.toggle("pip-mode", state.pipMode);
+    shell.style.opacity = state.pipMode ? (state.pipOpacity / 100).toFixed(2) : "1";
+    const pipPeers = document.getElementById("pipPeers");
+    pipPeers.innerHTML = state.peers.map(p => `
+      <button class="pip-peer-btn ${p.id === state.pipPeerId ? "active" : ""}" data-pip-peer="${p.id}">${p.name}</button>
+    `).join("");
+    pipPeers.querySelectorAll("[data-pip-peer]").forEach(b => {
+      b.onclick = () => { state.pipPeerId = b.dataset.pipPeer; render(); };
+    });
+    const opRange = document.getElementById("pipOpRange");
+    opRange.value = state.pipOpacity;
+    styleRange(opRange, false);
+    document.getElementById("pipOpLabel").textContent = `${state.pipOpacity}%`;
+  }
+
+  function toggleShare() {
+    state.live = !state.live;
+    render();
+    postAction(state.live ? "startShare" : "stopShare");
+  }
+
+  let lastRectsJson = "";
+  function reportTileRects() {
+    if (!isNative) return;
+    const dpr = window.devicePixelRatio || 1;
+    const rects = [];
+    if (state.mode === "room") {
+      document.querySelectorAll(".tile[data-peer-id]").forEach(el => {
+        const r = el.getBoundingClientRect();
+        if (r.width > 4 && r.height > 4) {
+          rects.push({ peerId: el.dataset.peerId, x: r.left * dpr, y: r.top * dpr, width: r.width * dpr, height: r.height * dpr });
+        }
+      });
+      const selfEl = document.getElementById("selfPreview");
+      if (selfEl && selfEl.style.display !== "none") {
+        const r = selfEl.getBoundingClientRect();
+        if (r.width > 4 && r.height > 4) {
+          rects.push({ peerId: "__self__", x: r.left * dpr, y: r.top * dpr, width: r.width * dpr, height: r.height * dpr });
+        }
+      }
+    }
+    const json = JSON.stringify(rects);
+    if (json !== lastRectsJson) {
+      lastRectsJson = json;
+      postAction("tileRects", { rects });
+    }
+  }
+
+  function renderError() {
+    const el = document.getElementById("errorBanner");
+    if (state.error) {
+      el.textContent = state.error;
+      el.classList.add("show");
+    } else {
+      el.classList.remove("show");
+    }
+  }
+
+  function render() {
+    document.getElementById("ambientGlow").style.display =
+      (state.mode !== "room" || !state.peers.some(p => p.videoLive && !p.paused)) ? "block" : "none";
+    renderTitlebar();
+    renderError();
+    if (state.mode !== "room") renderLobby();
+    else renderStage();
+    renderDock();
+    renderSelfPreview();
+    renderPip();
+    syncDemoChips();
+    requestAnimationFrame(reportTileRects);
+  }
+
+  // Native window chrome controls, drag, resize & error dismiss
+  document.getElementById("errorBanner").onclick = () => { state.error = ""; renderError(); postAction("dismissError"); };
+  document.querySelectorAll(".win-btn").forEach(btn => {
+    btn.onclick = () => postAction(btn.dataset.action);
+  });
+  document.getElementById("titlebar").addEventListener("mousedown", e => {
+    if (e.button !== 0 || e.target.closest("button, input")) return;
+    postAction("dragWindow");
+  });
+  document.getElementById("titlebar").addEventListener("dblclick", e => {
+    if (e.target.closest("button, input")) return;
+    postAction("maximize");
+  });
+  document.getElementById("pipBar").addEventListener("mousedown", e => {
+    if (e.button !== 0 || e.target.closest("button, input")) return;
+    postAction("dragWindow");
+  });
+  document.querySelectorAll(".resize-edge").forEach(el => {
+    el.addEventListener("mousedown", e => {
+      if (e.button === 0) postAction("dragResize", { dir: el.dataset.resize });
+    });
+  });
+  window.addEventListener("resize", () => requestAnimationFrame(reportTileRects));
+
+  // PIP controls
+  document.getElementById("pipOpRange").oninput = e => {
+    state.pipOpacity = Number(e.target.value);
+    renderPip();
+    postAction("setPipOpacity", { opacity: state.pipOpacity });
+  };
+  document.getElementById("pipExitBtn").onclick = () => {
+    state.pipMode = false; render(); postAction("togglePip", { enabled: false });
+  };
+
+  // Global keyboard shortcuts
+  window.addEventListener("keydown", e => {
+    if (e.key === "Escape") {
+      if (state.dockMode !== "share") { state.dockMode = "share"; renderDock(); }
+      else if (state.pipMode) { state.pipMode = false; render(); }
+      else if (state.focusedPeerId) { state.focusedPeerId = null; render(); }
+    } else if (e.key === "F9" && state.mode === "room") {
+      e.preventDefault(); toggleShare();
+    } else if (e.key === "F10" && state.mode === "room") {
+      e.preventDefault(); state.pipMode = !state.pipMode; render();
+    }
+  });
+
+  // Standalone browser demo scene switcher
+  function syncDemoChips() {
+    document.querySelectorAll(".demo-chip").forEach(chip => {
+      const s = chip.dataset.scene;
+      const active =
+        (s === "lobby" && state.mode === "lobby") ||
+        (s === "waiting" && state.mode === "room" && !state.peers.some(p => p.videoLive)) ||
+        (s === "pip" && state.pipMode) ||
+        (s === "source" && state.mode === "room" && !state.pipMode && state.dockMode === "source") ||
+        (s === "mixer" && state.mode === "room" && !state.pipMode && state.dockMode === "mixer") ||
+        (s === "live" && state.mode === "room" && !state.pipMode && state.dockMode === "share" && state.peers.some(p => p.videoLive));
+      chip.classList.toggle("active", active);
+    });
+  }
+
+  document.querySelectorAll(".demo-chip").forEach(chip => {
+    chip.onclick = () => {
+      const s = chip.dataset.scene;
+      state.pipMode = false;
+      state.focusedPeerId = null;
+      if (s === "lobby") {
+        state.mode = "lobby"; state.dockMode = "share";
+      } else if (s === "waiting") {
+        state.mode = "room"; state.dockMode = "share"; state.live = false;
+        state.peers.forEach(p => { p.videoLive = false; p.paused = false; });
+      } else {
+        state.mode = "room"; state.live = true;
+        state.peers.forEach(p => { p.videoLive = true; p.paused = false; });
+        state.dockMode = s === "source" ? "source" : s === "mixer" ? "mixer" : "share";
+        if (s === "pip") state.pipMode = true;
+      }
+      render();
+      if (s === "live") {
+        setTimeout(() => firePing("minsu", 0.62, 0.44, "지훈"), 260);
+      }
+    };
+  });
+
+  // Expose Rust -> WebView2 IPC hook
+  window.__hgv = {
+    update(patch) { Object.assign(state, patch); render(); },
+    receivePing(ping) { firePing(ping.peerId, ping.nx, ping.ny, ping.author); },
+  };
+  if (isNative) { postAction("ready"); }
+
+  // Optional ?scene=lobby|waiting|live|source|mixer|pip for direct preview
+  const initScene = new URLSearchParams(location.search).get("scene");
+  if (initScene && !isNative) {
+    const chip = document.querySelector(`.demo-chip[data-scene="${initScene}"]`);
+    if (chip) chip.click();
+    else render();
+  } else {
+    render();
+    if (!isNative) setTimeout(() => firePing("minsu", 0.62, 0.44, "지훈"), 420);
+  }
+})();
+</script>
+</body>
+</html>

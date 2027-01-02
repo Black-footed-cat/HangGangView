@@ -19,6 +19,8 @@ pub struct RoomTicket {
     pub host: EndpointAddr,
     pub room_secret: [u8; 16],
     pub host_name: String,
+    #[serde(default)]
+    pub squad_name: String,
 }
 
 impl RoomTicket {
@@ -66,6 +68,7 @@ pub enum ControlMessage {
     SetVideoPaused { paused: bool },
     Ping { nonce: u64, sent_ms: u64 },
     Pong { nonce: u64, sent_ms: u64 },
+    TacticalPing { target_peer: PeerId, nx: f32, ny: f32 },
 }
 
 pub async fn write_control<W: AsyncWrite + Unpin>(writer: &mut W, msg: &ControlMessage) -> Result<()> {
@@ -201,6 +204,7 @@ mod tests {
             host: EndpointAddr::new(host),
             room_secret: [42; 16],
             host_name: "방장".into(),
+            squad_name: "타르코프 고정팟".into(),
         };
         let code = ticket.encode().unwrap();
         assert!(code.starts_with("HGV1-"));
@@ -209,6 +213,7 @@ mod tests {
         assert_eq!(decoded.host, ticket.host);
         assert_eq!(decoded.room_secret, ticket.room_secret);
         assert_eq!(decoded.host_name, ticket.host_name);
+        assert_eq!(decoded.squad_name, ticket.squad_name);
         assert!(RoomTicket::decode(&code[5..]).is_err());
         assert!(RoomTicket::decode("HGV1-?").is_err());
         assert!(RoomTicket::decode("HGV1-e30").is_err());

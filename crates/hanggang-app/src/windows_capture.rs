@@ -1,6 +1,7 @@
 use std::{mem::size_of, path::Path};
 
 use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use windows::{
     core::{factory, Interface, PWSTR},
     Graphics::{
@@ -14,7 +15,13 @@ use windows::{
             Direct3D11::*,
             Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
             Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice},
+            Gdi::{
+                CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+                GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+                DIB_RGB_COLORS,
+            },
         },
+        Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS},
         System::{
             Threading::{
                 OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
@@ -123,6 +130,88 @@ pub fn valid_target(target: &CaptureTarget) -> bool {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(HWND(target.hwnd as _), Some(&mut pid)) };
     pid != 0 && pid == target.pid
+}
+
+/// Captures a compact 240x135 PNG data URL for the visual window picker.
+pub fn capture_window_thumbnail(hwnd_raw: isize) -> Option<String> {
+    const TW: usize = 240;
+    const TH: usize = 135;
+    let hwnd = HWND(hwnd_raw as _);
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut rect).ok()? };
+    let sw = (rect.right - rect.left).max(0) as usize;
+    let sh = (rect.bottom - rect.top).max(0) as usize;
+    if sw < 16 || sh < 16 || sw > 8192 || sh > 8192 {
+        return None;
+    }
+    let bgra = unsafe {
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let bmp = CreateCompatibleBitmap(screen_dc, sw as i32, sh as i32);
+        let old = SelectObject(mem_dc, bmp);
+        // PW_RENDERFULLCONTENT (2) captures D3D/DXGI/Chromium windows cleanly.
+        let ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
+        let mut pixels = vec![0u8; sw * sh * 4];
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: sw as i32,
+                biHeight: -(sh as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rows = if ok {
+            GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                sh as u32,
+                Some(pixels.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(HWND::default(), screen_dc);
+        if rows == 0 {
+            return None;
+        }
+        pixels
+    };
+
+    // Fast nearest/box downsample to 240x135 RGB PNG
+    let mut rgb = vec![0u8; TW * TH * 3];
+    for y in 0..TH {
+        let sy = (y * sh / TH).min(sh - 1);
+        for x in 0..TW {
+            let sx = (x * sw / TW).min(sw - 1);
+            let src = (sy * sw + sx) * 4;
+            let dst = (y * TW + x) * 3;
+            rgb[dst] = bgra[src + 2];
+            rgb[dst + 1] = bgra[src + 1];
+            rgb[dst + 2] = bgra[src];
+        }
+    }
+    let mut out = Vec::with_capacity(16 * 1024);
+    let mut enc = png::Encoder::new(&mut out, TW as u32, TH as u32);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    let mut writer = enc.write_header().ok()?;
+    writer.write_image_data(&rgb).ok()?;
+    writer.finish().ok()?;
+    Some(format!("data:image/png;base64,{}", STANDARD.encode(out)))
 }
 
 pub struct CapturedFrame {

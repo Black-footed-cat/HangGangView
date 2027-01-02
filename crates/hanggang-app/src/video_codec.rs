@@ -549,6 +549,7 @@ pub struct VideoEncoder {
     force: bool,
     in_flight: usize,
     seq: u32,
+    last_preview: Option<ID3D11Texture2D>,
 }
 
 impl VideoEncoder {
@@ -559,6 +560,7 @@ impl VideoEncoder {
         Ok(Self {
             device: device.clone(), context: context.clone(), transform, parameters,
             scaler: None, staging: None, ready: VecDeque::new(), force: true, in_flight: 0, seq: 0,
+            last_preview: None,
         })
     }
 
@@ -568,6 +570,10 @@ impl VideoEncoder {
 
     pub fn needs_keyframe(&self) -> bool {
         self.force
+    }
+
+    pub fn preview_texture(&self) -> Option<ID3D11Texture2D> {
+        self.last_preview.clone()
     }
 
     fn input(&mut self, texture: &ID3D11Texture2D) -> Result<IMFSample> {
@@ -617,6 +623,7 @@ impl VideoEncoder {
             let bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
             let texture = nv12(&self.device, preset, bind.0 as u32)?;
             self.scaler.as_ref().context("video processor")?.convert(bgra_tex, &texture)?;
+            self.last_preview = Some(texture.clone());
             let sample = self.input(&texture)?;
             if self.force {
                 if let Ok(api) = self.transform.mft.cast::<ICodecAPI>() {

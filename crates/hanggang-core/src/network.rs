@@ -2,6 +2,7 @@
 //! directly over each pair's QUIC connection (including iroh relay fallback).
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -78,13 +79,14 @@ pub enum NetEvent {
         height: u32,
         fps: u32,
     },
-    PeerRtt { peer_id: PeerId, rtt_ms: u32 },
+    PeerRtt { peer_id: PeerId, rtt_ms: u32, direct_p2p: Option<bool> },
     VideoFrameReceived { peer_id: PeerId, frame: VideoFramePacket },
     AudioPacketReceived { peer_id: PeerId, packet: AudioFramePacket },
     VideoFrameDropped { peer_id: PeerId },
     KeyframeRequested,
     VideoCongested,
     ActiveVideoReceiversChanged(usize),
+    VideoUploadMbps(f32),
 }
 
 type Events = mpsc::Sender<NetEvent>;
@@ -378,6 +380,7 @@ impl VideoDelivery {
 struct VideoQueue {
     pending: Mutex<VecDeque<(bool, Bytes)>>,
     ready: Notify,
+    sent_bytes: AtomicU64,
 }
 
 impl VideoQueue {
@@ -644,6 +647,10 @@ impl Room {
     async fn run(&mut self, commands: &mut Commands) -> Result<Option<NetCommand>> {
         let mut tick = interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let period = Duration::from_secs(1);
+        let mut upload_tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        upload_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut last_sample = Instant::now();
         loop {
             tokio::select! {
                 command = commands.recv() => match command {
@@ -679,6 +686,18 @@ impl Room {
                     }
                 },
                 Some(update) = self.inbox.recv() => self.update(update).await?,
+                _ = upload_tick.tick() => {
+                    let now = Instant::now();
+                    let elapsed = now.duration_since(last_sample).as_secs_f32();
+                    last_sample = now;
+                    let bytes: u64 = self.peers.values()
+                        .map(|p| p.video.sent_bytes.swap(0, Ordering::Relaxed))
+                        .sum();
+                    if elapsed > 0.0 && matches!(self.meta, Some(ControlMessage::StreamMeta { video_live: true, .. })) {
+                        let mbps = bytes as f32 * 8.0 / (elapsed * 1_000_000.0);
+                        let _ = self.events.try_send(NetEvent::VideoUploadMbps(mbps));
+                    }
+                }
                 _ = tick.tick() => {
                     self.dial_missing();
                     if self.is_host() {
@@ -953,7 +972,12 @@ impl Room {
             ControlMessage::Pong { sent_ms, .. } => {
                 let now = self.started.elapsed().as_millis() as u64;
                 let rtt_ms = now.saturating_sub(sent_ms).min(u64::from(u32::MAX)) as u32;
-                let _ = self.events.try_send(NetEvent::PeerRtt { peer_id: id, rtt_ms });
+                // A relay can stay open as a backup even while media uses IP.
+                let direct_p2p = peer.conn.paths().iter().find(|path| path.is_selected())
+                    .and_then(|path| {
+                        if path.is_ip() { Some(true) } else { path.is_relay().then_some(false) }
+                    });
+                let _ = self.events.try_send(NetEvent::PeerRtt { peer_id: id, rtt_ms, direct_p2p });
             }
             _ => {}
         }
@@ -1069,8 +1093,13 @@ async fn send_video(
             continue;
         };
         let mut stream = stream?;
+        // Count each completed payload once per recipient, excluding framing and dropped deltas.
+        let payload_len = bytes.len().saturating_sub(VIDEO_HEADER_SIZE) as u64;
         match timeout(limit, stream.write_chunk(bytes)).await {
-            Ok(Ok(())) if stream.finish().is_ok() => delivery.waiting_for_idr = false,
+            Ok(Ok(())) if stream.finish().is_ok() => {
+                frames.sent_bytes.fetch_add(payload_len, Ordering::Relaxed);
+                delivery.waiting_for_idr = false;
+            }
             _ => {
                 let _ = stream.reset(0u32.into());
                 delivery.dropped(Instant::now(), events);

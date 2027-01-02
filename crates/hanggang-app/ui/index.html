@@ -144,6 +144,7 @@
     background: var(--muted); position: relative;
   }
   .dot.mint { background: var(--mint); }
+  .dot.amber { background: var(--amber); color: var(--amber); }
   .dot.coral { background: var(--coral); }
   .dot.pulse::after {
     content: ""; position: absolute; inset: -4px; border-radius: 50%;
@@ -220,6 +221,8 @@
     font-variant-numeric: tabular-nums; white-space: nowrap;
   }
   .tb-status.live { color: var(--ink-dim); }
+  .titlebar:has(.tb-status.live:not([hidden])) .brand-name { display: none; }
+  .tb-bitrate { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .tb-status.squad { min-width: 0; }
   .tb-squad-name, .seat-name, .squad-name, .peer-name, .mixer-name, .source-exe, .pip-peer-btn {
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -345,9 +348,6 @@
     background: var(--raised); border: 1px solid var(--hairline);
     display: grid; place-items: center; font-size: 14px; font-weight: 700; color: var(--ink);
   }
-  .squad-row.live .squad-badge {
-    background: var(--mint-soft); border-color: var(--mint-border); color: var(--mint);
-  }
   .squad-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
   .squad-name { font-size: 14px; font-weight: 600; letter-spacing: -0.015em; }
   .squad-sub {
@@ -406,6 +406,8 @@
     display: flex; align-items: center; justify-content: center;
   }
   .app-shell.pip-mode .stage { padding: 0; }
+  .dock-autohidden .stage { padding-bottom: 10px; }
+  .dock-autohidden .self-preview { bottom: 12px; }
 
   /* Waiting room */
   .waiting-wrap {
@@ -497,7 +499,6 @@
   @container (max-width: 310px) {
     .tile .tile-stats, .tile .hud-div, .tile .peer-res { display: none; }
     .tile .tile-hud { max-width: calc(100% - 12px); right: 6px; gap: 3px; padding: 0 4px; }
-    .tile .vol-range { min-width: 0; }
     .tile .mini-icon-btn { flex-shrink: 0; }
   }
   @container (max-width: 155px) { .tile .vol-range { display: none; } }
@@ -562,7 +563,7 @@
   /* Tile Top-Right Hover HUD */
   .tile-hud {
     position: absolute; top: 10px; right: 10px; z-index: 6;
-    height: 34px; padding: 0 6px 0 11px; border-radius: 11px;
+    height: 34px; max-width: calc(100% - 20px); padding: 0 6px 0 11px; border-radius: 11px;
     background: var(--glass-heavy);
     backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
     border: 1px solid rgba(216, 224, 238, 0.11);
@@ -576,10 +577,27 @@
     opacity: 1; transform: translateY(0); pointer-events: auto;
   }
   .app-shell.pip-mode .tile-hud { display: none; }
+  .tile-stale, .master-muted-pill {
+    position: absolute; z-index: 5; left: 50%; transform: translateX(-50%);
+    display: inline-flex; align-items: center; gap: 8px; padding: 6px 11px;
+    border-radius: 999px; background: var(--glass-heavy); border: 1px solid var(--hairline-strong);
+    color: var(--amber); font: 500 11.5px var(--font); font-variant-numeric: tabular-nums;
+    white-space: nowrap; pointer-events: none;
+  }
+  .tile-stale { top: 50%; transform: translate(-50%, -50%); }
+  @container (max-width: 165px) {
+    .tile .tile-stale { max-width: calc(100% - 8px); padding: 4px 7px; white-space: normal; word-break: keep-all; }
+  }
+  .master-muted-pill { top: 14px; color: var(--coral-ink); }
+  .app-shell:not(.pip-mode) .workspace:has(.tile:is(:hover, :focus-within) .tile-hud) .master-muted-pill { top: 60px; }
+  .pip-mode .master-muted-pill { top: auto; bottom: 12px; left: auto; right: 12px; transform: none; }
   .hud-stats {
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
     font-family: var(--mono); font-size: 11px; color: var(--secondary);
     font-variant-numeric: tabular-nums; padding-right: 4px;
   }
+  .tile-hud .vol-range { min-width: 0; }
+  .tile-hud button { flex-shrink: 0; }
   .hud-div { width: 1px; height: 14px; background: var(--hairline-strong); }
 
   /* Custom sleek volume slider */
@@ -658,6 +676,12 @@
   .dock-anchor {
     position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
     z-index: 25; display: flex; flex-direction: column; align-items: center; gap: 10px;
+  }
+  .app-shell.dock-autohidden .dock-anchor {
+    transform: translate(-50%, calc(100% + 24px)); opacity: 0; pointer-events: none;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .dock-anchor { transition: transform 190ms var(--ease-out), opacity 150ms ease; }
   }
   .app-shell.pip-mode .dock-anchor, .dock-anchor.dock-hidden { display: none; }
 
@@ -750,6 +774,8 @@
     grid-auto-rows: max-content; max-height: min(460px, calc(100vh - 208px)); overflow-y: auto;
   }
   body.demo-mode .source-grid { max-height: min(460px, calc(100vh - 296px)); }
+  .monitor-warning { color: var(--amber); font-size: 11.5px; }
+  #dockAudio:disabled { cursor: default; color: var(--muted); background: transparent; }
   .source-empty { padding: 28px 0; text-align: center; color: var(--secondary); }
   .source-card {
     border-radius: 13px; overflow: hidden; cursor: pointer;
@@ -858,7 +884,7 @@
   .seat-card:has(.resume) { gap: 4px; }
   .resume { color: var(--mint); background: var(--mint-soft); height: 24px; }
   .mixer-name { margin-right: 6px; }
-  #muteAll.active { color: var(--coral-ink); background: var(--coral-soft); }
+  #muteAll.active, #dockMixer.master-muted { color: var(--coral-ink); background: var(--coral-soft); }
   [hidden], .hidden { display: none !important; }
 </style>
 </head>
@@ -873,7 +899,7 @@
   <button class="demo-chip" data-scene="solo-live">내 화면 (솔로)</button>
   <button class="demo-chip" data-scene="lobby">로비</button>
   <button class="demo-chip" data-scene="waiting">대기실</button>
-  <button class="demo-chip" data-scene="source">창 선택</button>
+  <button class="demo-chip" data-scene="source">공유 대상</button>
   <button class="demo-chip" data-scene="view">보기 설정</button>
   <button class="demo-chip" data-scene="mixer">믹서</button>
   <button class="demo-chip" data-scene="pip">미니 PIP</button>
@@ -903,6 +929,7 @@
 
   <main class="workspace" id="workspace">
     <div class="ambient-glow" id="ambientGlow"></div>
+    <div id="masterMutedPill" class="master-muted-pill" role="status" hidden>전체 음소거 · M</div>
     <div class="error-banner" id="errorBanner" title="클릭하여 닫기"></div>
     <button type="button" class="notice-banner" id="noticeBanner" title="클릭하여 닫기" aria-live="polite">
       <span class="dot mint" aria-hidden="true"></span><span id="noticeText"></span>
@@ -1004,7 +1031,12 @@
     live: false,
     preset: "P1080Fps60",
     bitrateMbps: "0.0",
+    uploadMbps: null,
     gameAudio: true,
+    masterMuted: false,
+    activeReceivers: 0,
+    selectedIsMonitor: false,
+    dockAutoHide: true,
     selfPreview: true,
     copied: false,
     dockMode: "share",
@@ -1031,23 +1063,26 @@
     squadName: "타르코프 고정팟",
     nickname: "병인",
     savedSquads: [
-      { id: "sq-1", name: "타르코프 고정팟", role: "방장", membersOnline: 3, lastUsed: "방금 전", live: true },
-      { id: "sq-2", name: "주말 배그 스쿼드", role: "팀원", membersOnline: 0, lastUsed: "어제", live: false },
+      { id: "sq-1", name: "타르코프 고정팟", role: "방장", lastUsed: "방금 전" },
+      { id: "sq-2", name: "주말 배그 스쿼드", role: "팀원", lastUsed: "어제" },
     ],
     live: true,
     preset: "P1440Fps60",
-    bitrateMbps: "13.8",
+    bitrateMbps: "7.5",
+    activeReceivers: 2,
     selectedWindowId: 1,
     windows: [
+      { id: 5, title: "모니터 1 · 주 화면 (2560×1440)", exe: "전체 모니터", isMonitor: true, theme: "streets" },
+      { id: 6, title: "모니터 2 (1920×1080)", exe: "전체 모니터", isMonitor: true, theme: "map" },
       { id: 1, title: "EscapeFromTarkov", exe: "EscapeFromTarkov.exe", game: true, theme: "customs" },
       { id: 2, title: "VALORANT", exe: "VALORANT-Win64.exe", game: true, theme: "labs" },
       { id: 3, title: "Tarkov Map · Customs", exe: "msedge.exe", game: false, theme: "map" },
       { id: 4, title: "Discord", exe: "Discord.exe", game: false, theme: "streets" },
     ],
     peers: [
-      { id: "minsu", name: "민수", rtt: 11, fps: 60, res: "1440p", volume: 80, muted: false, paused: false, videoLive: true, theme: "customs" },
-      { id: "jihun", name: "지훈", rtt: 15, fps: 60, res: "1080p", volume: 100, muted: false, paused: false, videoLive: true, theme: "streets" },
-      { id: "hyunwoo", name: "현우", rtt: 19, fps: 60, res: "1440p", volume: 55, muted: false, paused: false, videoLive: true, theme: "labs" },
+      { id: "minsu", name: "민수", rtt: 11, path: "direct", fps: 60, res: "1440p", volume: 80, muted: false, paused: false, videoLive: true, theme: "customs" },
+      { id: "jihun", name: "지훈", rtt: 78, path: "relay", fps: 60, res: "1080p", volume: 100, muted: false, paused: false, videoLive: true, theme: "streets" },
+      { id: "hyunwoo", name: "현우", rtt: 19, path: "direct", fps: 60, res: "1440p", volume: 55, muted: false, paused: false, videoLive: true, theme: "labs" },
     ],
   });
 
@@ -1153,8 +1188,8 @@
   }
 
   // IDs stay in DOM properties and maps, never in selectors or inline handlers.
-  function syncRows(parent, items, create, update) {
-    const keys = new Set(items.map(item => String(item.id)));
+  function syncRows(parent, items, create, update, keyOf = item => String(item.id)) {
+    const keys = new Set(items.map(keyOf));
     const rows = new Map();
     for (const child of Array.from(parent.children)) {
       if (child.classList.contains("split-gutter")) continue;
@@ -1162,7 +1197,7 @@
       else child.remove();
     }
     items.forEach((item, index) => {
-      const key = String(item.id);
+      const key = keyOf(item);
       let row = rows.get(key);
       if (!row) {
         row = create(item);
@@ -1176,16 +1211,37 @@
   }
 
   function renderBitrate() {
-    const label = `${currentPreset().short} · ${state.bitrateMbps}`;
-    document.querySelectorAll(".tb-bitrate").forEach(el => setText(el, `${label}M`));
+    const count = state.activeReceivers;
+    const rate = Number(state.bitrateMbps);
+    const total = state.uploadMbps ?? (rate * count).toFixed(1);
+    const multi = state.live && count >= 2;
+    const label = `${currentPreset().short} · ${state.bitrateMbps}M` + (multi ? ` ×${count} (${total}M)` : "");
+    const status = document.querySelector(".tb-status.live");
+    if (status) {
+      setText(status.querySelector(".tb-bitrate"), label);
+      const title = multi ? `${label} · 1인당 평균 ${state.bitrateMbps} Mbps · 영상 업로드 합계 ${total} Mbps` : label;
+      status.title = title;
+      byId("tbLeft").title = state.live ? title : "";
+    }
     const stats = root.querySelector(".self-stage .peer-res");
-    if (stats) setText(stats, `${label} Mbps`);
+    if (stats) setText(stats, label);
   }
 
   function renderPeerStats(peer) {
     const tile = tiles.get(peer.id);
     if (tile) {
-      setText(tile.querySelector(".tile-stats"), `${peer.fps}fps · ${peer.rtt}ms`);
+      const stats = tile.querySelector(".tile-stats");
+      const path = peer.path === "direct" ? "직결" : peer.path === "relay" ? "릴레이" : "";
+      const dot = stats.firstElementChild;
+      dot.hidden = !path;
+      dot.classList.toggle("mint", peer.path === "direct");
+      dot.classList.toggle("amber", peer.path === "relay");
+      setText(stats.lastElementChild, `${path ? path + " · " : ""}${peer.rtt ?? 0}ms · ${peer.fps ?? 0}fps`);
+      const stale = tile.querySelector(".tile-stale");
+      stale.hidden = !peer.recovering;
+      if (peer.recovering) {
+        setText(stale.lastElementChild, `영상 복구 중 · ${(peer.staleMs / 1000).toFixed(1)}초`);
+      }
       setText(tile.querySelector(".peer-res"), peer.res);
       tile.querySelector(".tile-waiting").classList.toggle("hidden", peer.ready !== false);
     } else if (waitingSlots.has(peer.id)) {
@@ -1194,12 +1250,14 @@
   }
 
   function updateTelemetry(telemetry) {
-    state.bitrateMbps = telemetry.bitrateMbps;
+    state.bitrateMbps = telemetry.bitrateMbps ?? state.bitrateMbps;
+    state.activeReceivers = telemetry.activeReceivers ?? state.activeReceivers;
+    state.uploadMbps = telemetry.uploadMbps;
     if (state.mode === "room") renderBitrate();
-    for (const { id, rtt, fps, res, ready } of telemetry.peers) {
+    for (const { id, rtt, fps, res, ready, path, recovering, staleMs } of telemetry.peers ?? []) {
       const peer = state.peers.find(p => p.id === id);
       if (!peer) continue;
-      Object.assign(peer, { rtt, fps, res, ready });
+      Object.assign(peer, { rtt, fps, res, ready, path, recovering, staleMs });
       renderPeerStats(peer);
     }
   }
@@ -1223,6 +1281,7 @@
   function leave() {
     if (isNative) return postAction("leave");
     state.mode = "lobby";
+    state.masterMuted = false;
     state.pipMode = false;
     state.focusedPeerId = null;
     state.copied = false;
@@ -1314,7 +1373,7 @@
     const live = left.querySelector(".live");
     squad.hidden = squad.previousElementSibling.hidden = !room;
     live.hidden = live.previousElementSibling.hidden = !room || !state.live;
-    if (!room) return;
+    if (!room) { left.title = ""; return; }
     setText(squad.querySelector(".tb-squad-name"), `${state.squadName} · ${1 + state.peers.length} / 4`);
     const copy = byId("btnCopy");
     copy.classList.toggle("copied", state.copied);
@@ -1329,7 +1388,7 @@
         <div class="squad-meta">
           <div class="squad-name"></div>
           <div class="squad-sub">
-            <span class="dot"></span><span class="squad-status"></span><span>·</span><span class="squad-role"></span>
+            <span class="squad-role"></span><span>·</span><span class="squad-status"></span>
           </div>
         </div>
         <button class="squad-go">입장 ${ICONS.arrow}</button>
@@ -1441,11 +1500,9 @@
     if (nick !== document.activeElement && nick.value !== state.nickname) nick.value = state.nickname;
     setText(root.querySelector(".nick-avatar"), initial(nick.value));
     syncRows(root.querySelector(".squad-list"), state.savedSquads, createSquadRow, (row, s) => {
-      row.classList.toggle("live", Boolean(s.live));
-      row.querySelector(".dot").classList.toggle("mint", Boolean(s.live));
       setText(row.querySelector(".squad-badge"), initial(s.name));
       setText(row.querySelector(".squad-name"), s.name);
-      setText(row.querySelector(".squad-status"), s.live ? `${s.membersOnline}명 접속 중` : s.lastUsed);
+      setText(row.querySelector(".squad-status"), s.lastUsed);
       setText(row.querySelector(".squad-role"), s.role);
     });
   }
@@ -1463,7 +1520,7 @@
             <div class="seat-grid"></div>
             <div class="waiting-copy">
               <div class="waiting-title"></div>
-              <div class="waiting-sub" id="shareHint">창을 고르거나 <span class="kbd">F9</span> 키로 바로 공유를 시작하세요</div>
+              <div class="waiting-sub" id="shareHint">창이나 모니터를 고르거나 <span class="kbd">F9</span> 키로 바로 공유를 시작하세요</div>
               <div class="waiting-sub" id="previewHint">내 화면 미리보기가 꺼져 있습니다 · 하단 눈 아이콘으로 켤 수 있어요</div>
               <button class="btn-primary" id="resumeAll">모두 다시 보기</button>
               <button class="ghost-btn" id="enablePreview">${ICONS.eye} 미리보기 켜기</button>
@@ -1548,13 +1605,9 @@
     focusScreen(!state.pipMode && state.focusedPeerId === peerId ? null : peerId);
   }
 
-  function toggleMuteAll() {
-    const mute = state.peers.some(p => !p.muted);
-    for (const peer of state.peers) {
-      if (peer.muted === mute) continue;
-      peer.muted = mute;
-      postAction("mute", { peerId: peer.id });
-    }
+  function toggleMasterMute() {
+    if (isNative) return postAction("toggleMasterMute");
+    state.masterMuted = !state.masterMuted;
     render();
   }
 
@@ -1648,10 +1701,10 @@
           <span class="peer-res"></span>
           <button class="mini-icon-btn" data-mute>${ICONS.speakerOn}${ICONS.speakerOff}</button>
         </div>
+        <div class="tile-stale" hidden><span class="dot amber pulse"></span><span></span></div>
         <div class="tile-hud">
-          <span class="hud-stats tile-stats"></span>
+          <span class="hud-stats tile-stats"><span class="dot" hidden></span><span></span></span>
           <span class="hud-div"></span>
-          <button class="mini-icon-btn" data-mute>${ICONS.speakerOn}${ICONS.speakerOff}</button>
           <input class="vol-range" type="range" min="0" max="150" data-vol aria-label="볼륨" />
           <button class="mini-icon-btn" data-pause>${ICONS.pause}${ICONS.play}</button>
           <button class="mini-icon-btn" data-focus>${ICONS.expand}${ICONS.grid}</button>
@@ -1660,7 +1713,7 @@
     `);
     tile.dataset.peerId = peerId;
     if (!isNative) paintScene(tile.querySelector("canvas"), peer.theme || "customs");
-    tile.querySelectorAll("[data-mute]").forEach(btn => { btn.dataset.mute = peerId; });
+    tile.querySelector("[data-mute]").dataset.mute = peerId;
     tile.querySelector("[data-vol]").dataset.vol = peerId;
     tile.querySelector("[data-pause]").dataset.pause = peerId;
     const focus = tile.querySelector("[data-focus]");
@@ -1828,6 +1881,53 @@
     return row;
   }
 
+  const dockAnchor = byId("dockAnchor");
+  const shell = byId("appShell");
+  let hideDockTimer;
+  let pointerOnDock = false;
+
+  function setDockHidden(hidden) {
+    if (shell.classList.contains("dock-autohidden") === hidden) return;
+    shell.classList.toggle("dock-autohidden", hidden);
+    layoutGrid();
+    scheduleReportTileRects();
+  }
+
+  function syncDockVisibility(reveal = false) {
+    const canHide = state.mode === "room" && shell.classList.contains("video-active") &&
+      state.dockAutoHide && !state.pipMode && state.dockMode === "share" && !pointerOnDock;
+    if (!canHide || reveal) {
+      clearTimeout(hideDockTimer);
+      hideDockTimer = null;
+      setDockHidden(false);
+    }
+    if (canHide && !hideDockTimer && !shell.classList.contains("dock-autohidden")) {
+      hideDockTimer = setTimeout(() => {
+        hideDockTimer = null;
+        setDockHidden(true);
+      }, 2800);
+    }
+  }
+
+  dockAnchor.addEventListener("pointerenter", () => {
+    pointerOnDock = true;
+    syncDockVisibility(true);
+  });
+  dockAnchor.addEventListener("pointerleave", () => {
+    pointerOnDock = false;
+    syncDockVisibility(true);
+  });
+  dockAnchor.addEventListener("focusin", () => syncDockVisibility(true));
+  window.addEventListener("pointermove", e => {
+    if (!shell.classList.contains("dock-autohidden") || e.clientY >= window.innerHeight - 84) {
+      syncDockVisibility(true);
+    }
+  });
+  window.addEventListener("pointerdown", e => {
+    if (e.target.closest?.(".tile, .titlebar, .split-gutter")) return;
+    syncDockVisibility(true);
+  }, true);
+
   function setDockMode(mode, { selected = false } = {}) {
     if (state.pipMode || state.mode !== "room") mode = "share";
     if (state.dockMode === "source" && mode !== "source" && !selected) {
@@ -1835,6 +1935,7 @@
     }
     state.dockMode = mode;
     renderDock();
+    syncDockVisibility();
     if (!isNative) syncDemoChips();
   }
 
@@ -1879,14 +1980,27 @@
     };
     byId("dockPreview").onclick = toggleSelfPreview;
     byId("dockView").onclick = () => setDockMode(state.dockMode === "view" ? "share" : "view");
-    byId("muteAll").onclick = toggleMuteAll;
+    byId("muteAll").onclick = toggleMasterMute;
     byId("dockMixer").onclick = () => setDockMode("mixer");
     byId("dockCloseMixer").onclick = () => setDockMode("share");
   }
 
+  // Keep HWND and HMONITOR in distinct namespaces, including thumbnail patches.
+  const sourceKey = win => win.isMonitor ? `m${win.id}` : String(win.id);
+  const isSelectedSource = win => win.id === state.selectedWindowId &&
+    Boolean(win.isMonitor) === state.selectedIsMonitor;
+
+  function hideSourceThumbs() {
+    // The selected display may be absent during a picker refresh.
+    return state.live && state.selectedIsMonitor;
+  }
+
   function syncThumb(card) {
     const image = card.querySelector(".win-thumb");
-    const url = thumbCache[card.dataset.win];
+    const hideThumbsForPrivacy = hideSourceThumbs();
+    const url = !hideThumbsForPrivacy && thumbCache[card.dataset.key];
+    if (!isNative) card.querySelector("canvas").hidden = hideThumbsForPrivacy;
+    card.querySelector(".thumb-fallback").hidden = !isNative && !hideThumbsForPrivacy;
     if (!url) {
       image.hidden = true;
       image.removeAttribute("src");
@@ -1914,8 +2028,9 @@
       <button class="source-card">
         <div class="source-thumb">
           <img class="win-thumb" alt="" hidden />
-          ${isNative ? `<span class="thumb-fallback">${ICONS.monitor}</span>` : `<canvas width="240" height="135"></canvas>`}
-          <span class="source-tag"><span class="dot mint" style="width:5px;height:5px;"></span>게임</span>
+          <span class="thumb-fallback">${ICONS.monitor}</span>
+          ${isNative ? "" : `<canvas width="240" height="135"></canvas>`}
+          <span class="source-tag"></span>
         </div>
         <div class="source-info">
           <div style="min-width:0;">
@@ -1927,12 +2042,15 @@
       </button>
     `);
     card.dataset.win = hwnd;
-    syncThumb(card);
     if (!isNative) paintScene(card.querySelector("canvas"), win.theme || "customs");
     card.onclick = () => {
-      if (!isNative) state.selectedWindowId = hwnd;
+      const isMonitor = Boolean(win.isMonitor);
+      if (!isNative) {
+        state.selectedWindowId = hwnd;
+        state.selectedIsMonitor = isMonitor;
+      }
       setDockMode("share", { selected: true });
-      if (isNative) postAction("selectWindow", { hwnd });
+      if (isNative) postAction("selectWindow", isMonitor ? { hwnd, isMonitor } : { hwnd });
       else paintSelfPreview();
     };
     return card;
@@ -1943,24 +2061,35 @@
       pop.replaceChildren(element(`
         <div class="popover glass">
           <div class="pop-head">
-            <span class="pop-title">공유할 창 선택</span>
+            <span class="pop-title">공유 대상 선택</span>
+            <span class="monitor-warning">모니터 공유 · 바탕화면 노출 주의</span>
             <button class="ghost-btn" id="btnRefreshWin" style="height:24px;font-size:11.5px;">새로고침</button>
           </div>
           <div class="source-grid"></div>
-          <div class="source-empty">공유할 수 있는 창이 없습니다</div>
+          <div class="source-empty">공유할 수 있는 창이나 모니터가 없습니다</div>
         </div>
       `));
       byId("btnRefreshWin").onclick = () => postAction("refreshWindows");
     }
+    const warning = pop.querySelector(".monitor-warning");
+    const hideThumbsForPrivacy = hideSourceThumbs();
+    warning.hidden = !hideThumbsForPrivacy && !state.windows.some(w => w.isMonitor);
+    setText(warning, hideThumbsForPrivacy
+      ? "모니터 공유 중 · 개인정보 보호를 위해 썸네일 숨김"
+      : "모니터 공유 · 바탕화면 노출 주의");
     pop.querySelector(".source-empty").hidden = state.windows.length !== 0;
     syncRows(pop.querySelector(".source-grid"), state.windows, createSourceCard, (card, win) => {
-      const selected = win.id === state.selectedWindowId;
+      syncThumb(card);
+      const selected = isSelectedSource(win);
       card.classList.toggle("selected", selected);
       card.querySelector(".source-check").hidden = !selected;
-      card.querySelector(".source-tag").hidden = !win.game;
+      const tag = card.querySelector(".source-tag");
+      tag.hidden = !win.game && !win.isMonitor;
+      setText(tag, win.isMonitor ? "모니터" : "게임");
       setText(card.querySelector(".source-title"), win.title);
       setText(card.querySelector(".source-exe"), win.exe);
-    });
+      card.title = win.isMonitor ? `${win.title} · 게임음 없이 공유` : win.title;
+    }, sourceKey);
   }
 
   function renderQualityPicker(pop) {
@@ -2017,6 +2146,7 @@
             </div>`).join("")}
           <button class="view-toggle" role="switch" data-pref="includeSelfInGrid">그리드에 내 화면 포함</button>
           <button class="view-toggle" role="switch" data-pref="minimalHud">HUD 최소화 (H)</button>
+          <button class="view-toggle" role="switch" data-pref="dockAutoHide">독 자동 숨김</button>
           <div class="view-help">1~4 전환 · 0/Esc 전체 · M 전체 음소거 · 경계선 드래그 비율 조절</div>
         </div>`));
       pop.querySelectorAll("[data-pref]").forEach(button => {
@@ -2057,8 +2187,9 @@
     byId("dockCloseMixer").hidden = !mixer;
     const muteAll = byId("muteAll");
     muteAll.hidden = !mixer;
-    muteAll.disabled = !state.peers.length;
-    const muted = !muteAll.disabled && state.peers.every(p => p.muted);
+    const muted = state.masterMuted;
+    byId("dockMixer").classList.toggle("master-muted", muted);
+    byId("dockMixer").title = muted ? "믹서 · 전체 음소거 중 (M)" : "믹서";
     muteAll.classList.toggle("active", muted);
     muteAll.setAttribute("aria-pressed", String(muted));
     setText(muteAll, muted ? "전체 해제 (M)" : "전체 음소거 (M)");
@@ -2070,15 +2201,18 @@
         syncPeerControls(row, peer);
       });
     } else {
-      const selWin = state.windows.find(w => w.id === state.selectedWindowId) || null;
-      const sourceLabel = selWin?.title || state.selectedWindowTitle || "창 선택";
+      const selWin = state.windows.find(isSelectedSource) || null;
+      const sourceLabel = selWin?.title || state.selectedWindowTitle || "공유 대상";
       setText(dock.querySelector(".source-name"), sourceLabel);
       setText(byId("dockQuality").querySelector("span"), currentPreset().label);
       byId("dockSource").classList.toggle("active", state.dockMode === "source");
       byId("dockQuality").classList.toggle("active", state.dockMode === "quality");
       byId("dockView").classList.toggle("active", state.dockMode === "view");
       byId("dockView").setAttribute("aria-expanded", String(state.dockMode === "view"));
-      byId("dockAudio").classList.toggle("mint", state.gameAudio);
+      const audio = byId("dockAudio");
+      audio.disabled = state.selectedIsMonitor;
+      audio.title = audio.disabled ? "모니터 공유에서는 게임음이 꺼집니다" : "선택한 창의 게임음 공유";
+      audio.classList.toggle("mint", !audio.disabled && state.gameAudio);
       byId("dockPreview").classList.toggle("active", state.selfPreview && state.live);
     }
     if (state.dockMode === "source") renderSourcePicker(pop);
@@ -2096,7 +2230,7 @@
   function paintSelfPreview() {
     const canvas = preview.hidden ? root.querySelector(".self-stage canvas") : byId("selfCanvas");
     if (!canvas) return;
-    const win = state.windows.find(w => w.id === state.selectedWindowId);
+    const win = state.windows.find(isSelectedSource);
     if (win && canvas.dataset.theme !== win.theme) {
       canvas.dataset.theme = win.theme;
       paintScene(canvas, win.theme);
@@ -2106,7 +2240,6 @@
   function renderOpacity() {
     const range = byId("pipOpRange");
     if (Number(range.value) !== state.pipOpacity) range.value = state.pipOpacity;
-    const shell = byId("appShell");
     // Keep text and controls readable over bright video at the lowest HUD opacity.
     shell.style.setProperty("--pip-opacity", (state.pipOpacity / 100).toFixed(2));
     styleRange(range, false);
@@ -2177,14 +2310,40 @@
     }
   }
 
+  let closeDeadline = 0;
+  let closeTimer;
+  const closeWarning = "화면 공유 중입니다 · 3초 내 다시 누르면 종료됩니다";
+
+  function cancelClose() {
+    clearTimeout(closeTimer);
+    closeDeadline = 0;
+  }
+
+  function requestClose() {
+    if (!state.live || performance.now() < closeDeadline) {
+      cancelClose();
+      postAction("close");
+    } else {
+      cancelClose();
+      closeDeadline = performance.now() + 3000;
+      closeTimer = setTimeout(() => { cancelClose(); renderBanners(); }, 3000);
+    }
+    renderBanners();
+  }
+
   let dismissedNotice = "";
   function renderBanners() {
+    if (!state.live && closeDeadline) cancelClose();
+    const warning = closeDeadline > performance.now();
     const banner = byId("errorBanner");
     setText(banner, state.error);
-    banner.classList.toggle("show", Boolean(state.error));
+    banner.classList.toggle("show", !warning && Boolean(state.error));
     if (state.notice !== dismissedNotice) dismissedNotice = "";
-    setText(byId("noticeText"), state.notice);
-    byId("noticeBanner").classList.toggle("show", !state.error && state.notice !== dismissedNotice);
+    const notice = byId("noticeBanner");
+    setText(byId("noticeText"), warning ? closeWarning : state.notice);
+    notice.querySelector(".dot").classList.toggle("amber", warning);
+    notice.querySelector(".dot").classList.toggle("mint", !warning);
+    notice.classList.toggle("show", warning || (!state.error && state.notice !== dismissedNotice));
   }
 
   function render() {
@@ -2207,13 +2366,13 @@
         ? [focused] : [focused, ...items.filter(p => p.id !== focused.id)];
     }
     const hasActiveVideo = items.length > 0;
-    const shell = byId("appShell");
     shell.classList.toggle("maximized", state.isMaximized);
     shell.classList.toggle("pip-mode", state.pipMode);
     shell.classList.toggle("minimal-hud", state.minimalHud);
     shell.classList.toggle("cover", state.videoFit === "Cover");
     shell.classList.toggle("video-active", hasActiveVideo);
     byId("ambientGlow").hidden = hasActiveVideo;
+    byId("masterMutedPill").hidden = !inRoom || !state.masterMuted;
     preview.hidden = !hasActiveVideo || !showSelf || state.pipMode || items.includes(SELF) || state.includeSelfInGrid;
     if (hasActiveVideo) {
       renderStage(items);
@@ -2253,7 +2412,7 @@
     Object.assign(state, patch);
     if (patch.pipMode === false) state.pipPeerId = null;
     if (patch.windows) {
-      const ids = new Set(state.windows.map(w => String(w.id)));
+      const ids = new Set(state.windows.map(sourceKey));
       for (const id of Object.keys(thumbCache)) {
         if (!ids.has(id)) delete thumbCache[id];
       }
@@ -2270,15 +2429,21 @@
   }
 
   // Native window chrome controls, drag, resize & banner dismissal
-  byId("noticeBanner").onclick = () => { dismissedNotice = state.notice; renderBanners(); };
+  byId("noticeBanner").onclick = () => {
+    if (closeDeadline) cancelClose();
+    else dismissedNotice = state.notice;
+    renderBanners();
+  };
   document.getElementById("errorBanner").onclick = () => { state.error = ""; renderBanners(); postAction("dismissError"); };
   document.querySelectorAll(".win-btn").forEach(btn => {
-    btn.onclick = () => postAction(btn.dataset.action);
+    btn.onclick = btn.dataset.action === "close" ? requestClose : () => postAction(btn.dataset.action);
   });
   document.getElementById("titlebar").addEventListener("mousedown", e => {
     if (e.button !== 0 || e.detail >= 2 || e.target.closest("button, input, .switcher")) return;
     if (!state.isMaximized) return postAction("dragWindow");
     const { clientX: startX, clientY: startY } = e;
+    const bounds = e.currentTarget.getBoundingClientRect();
+    const anchorRatio = (startX - bounds.left) / Math.max(1, bounds.width);
     const drag = new AbortController();
     const cancel = () => drag.abort();
     const options = { signal: drag.signal };
@@ -2287,7 +2452,7 @@
     window.addEventListener("mousemove", ev => {
       if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 4) return;
       cancel();
-      postAction("dragWindow");
+      postAction("dragWindow", { anchorRatio });
     }, options);
   });
   document.getElementById("titlebar").addEventListener("dblclick", e => {
@@ -2334,6 +2499,7 @@
   }
 
   window.addEventListener("keydown", e => {
+    syncDockVisibility(true);
     if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey ||
         e.target.closest?.("input, textarea, select, [contenteditable]")) return;
     if (e.key === "F11") {
@@ -2355,7 +2521,7 @@
       if (screen) toggleFocus(screen.id);
     } else if (key === "arrowleft" || key === "arrowright") {
       cycleScreen(key === "arrowleft" ? -1 : 1, false);
-    } else if (key === "m" || e.code === "KeyM") toggleMuteAll();
+    } else if (key === "m" || e.code === "KeyM") toggleMasterMute();
     else if (key === "h" || e.code === "KeyH") setViewPrefs({ minimalHud: !state.minimalHud });
     else if (key === "f9" || key === "f10") {
       if (!isNative) {
@@ -2407,7 +2573,7 @@
       const count = scene === "solo-live" ? 0 : scene === "split" ? 2 : 3;
       Object.assign(state, {
         mode: scene === "lobby" ? "lobby" : "room",
-        copied: false, pipMode: scene === "pip", pipPeerId: null, focusedPeerId: null,
+        copied: false, masterMuted: false, pipMode: scene === "pip", pipPeerId: null, focusedPeerId: null,
         live: !["waiting", "lobby", "split"].includes(scene), selfPreview: true,
         peers: demoPeers.slice(0, count).map(p => ({ ...p, videoLive: scene !== "waiting" })),
         dockMode: ["source", "mixer", "view"].includes(scene) ? scene : "share",

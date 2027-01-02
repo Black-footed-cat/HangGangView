@@ -33,25 +33,29 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use windows::Win32::{
-    Foundation::{GlobalFree, BOOL, HANDLE, HWND, POINT, RECT},
+    Foundation::{GlobalFree, BOOL, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM},
     Graphics::{
         Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
         Dwm::{
             DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
             DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
         },
-        Gdi::ClientToScreen,
+        Gdi::{ClientToScreen, MonitorFromPoint, MONITOR_DEFAULTTONEAREST},
     },
     System::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
         DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
         Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        Threading::GetCurrentThreadId,
     },
     UI::{
-        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F10, VK_F9},
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_F10, VK_F9,
+        },
         WindowsAndMessaging::{
-            GetClientRect, MessageBoxW, SetWindowPos, MB_ICONERROR, MB_OK, SWP_NOACTIVATE,
-            SWP_NOOWNERZORDER, SWP_NOZORDER,
+            GetClientRect, GetCursorPos, GetMessageW, MessageBoxW, PeekMessageW, PostThreadMessageW,
+            SetWindowPos, MB_ICONERROR, MB_OK, MSG, PM_NOREMOVE, SWP_NOACTIVATE,
+            SWP_NOOWNERZORDER, SWP_NOZORDER, WM_HOTKEY, WM_QUIT,
         },
     },
 };
@@ -76,13 +80,17 @@ use video_codec::{
     fallback_preset, scaled_bitrate_kbps, DecodedFrame, MediaFoundation, VideoDecoder, VideoEncoder,
 };
 use windows_capture::{
-    capture_window_thumbnail, enumerate_windows, is_auto_share_game_exe, valid_target,
+    capture_monitor_thumbnail, capture_window_thumbnail, enumerate_windows, is_auto_share_game_exe,
+    monitor_info, valid_target,
     AcquireOutcome, CaptureTarget, WgcCapturer,
 };
 use worker::Worker;
 
 const HIDE_PAUSE_GRACE: Duration = Duration::from_secs(2);
 const KEYFRAME_RETRY: Duration = Duration::from_millis(750);
+const STALE_THRESHOLD: Duration = Duration::from_millis(2500);
+const HOTKEY_F9: i32 = 1;
+const HOTKEY_F10: i32 = 2;
 const HOTKEY_INTERVAL: Duration = Duration::from_millis(25);
 const LOBBY_INTERVAL: Duration = Duration::from_millis(250);
 const VIDEO_INTERVAL: Duration = Duration::from_millis(5);
@@ -160,7 +168,6 @@ struct CaptureWorker {
     reduce_quality: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
     encoding: Arc<AtomicBool>,
-    bytes_sent: Arc<AtomicU64>,
     preview: Arc<Mutex<Option<ID3D11Texture2D>>>,
     preview_seq: Arc<AtomicU64>,
     last_preview_seq: u64,
@@ -181,7 +188,6 @@ impl CaptureWorker {
         let keyframe = Arc::new(AtomicBool::new(true));
         let reduce_quality = Arc::new(AtomicBool::new(false));
         let encoding = Arc::new(AtomicBool::new(false));
-        let bytes_sent = Arc::new(AtomicU64::new(0));
         let preview = Arc::new(Mutex::new(None));
         let preview_seq = Arc::new(AtomicU64::new(0));
         let (preset_tx, preset_changes) = std::sync::mpsc::channel();
@@ -194,7 +200,6 @@ impl CaptureWorker {
             preset_tx,
             keyframe: keyframe.clone(),
             encoding: encoding.clone(),
-            bytes_sent: bytes_sent.clone(),
             preview: preview.clone(),
             target,
             preset,
@@ -209,7 +214,6 @@ impl CaptureWorker {
             reduce_quality,
             keyframe,
             encoding,
-            bytes_sent,
             preview,
             preview_seq,
             last_preview_seq: 0,
@@ -233,10 +237,6 @@ impl CaptureWorker {
     fn preview_texture(&self) -> Option<ID3D11Texture2D> {
         self.preview.lock().ok().and_then(|g| g.clone())
     }
-
-    fn take_bytes_sent(&self) -> u64 {
-        self.bytes_sent.swap(0, Ordering::Relaxed)
-    }
 }
 
 struct CapturePump {
@@ -248,13 +248,19 @@ struct CapturePump {
     preset_tx: std::sync::mpsc::Sender<StreamPreset>,
     keyframe: Arc<AtomicBool>,
     encoding: Arc<AtomicBool>,
-    bytes_sent: Arc<AtomicU64>,
     preview: Arc<Mutex<Option<ID3D11Texture2D>>>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     target: CaptureTarget,
     preset: StreamPreset,
     tx: mpsc::Sender<NetCommand>,
+}
+
+fn step_up_preset(current: StreamPreset, target: StreamPreset) -> Option<StreamPreset> {
+    let presets = StreamPreset::ALL;
+    let current = presets.iter().position(|&p| p == current)?;
+    let target = presets.iter().position(|&p| p == target)?;
+    (current < target).then(|| presets[current + 1])
 }
 
 impl CapturePump {
@@ -279,14 +285,17 @@ impl CapturePump {
     }
 
     fn run(&self, stop: &AtomicBool) -> Result<()> {
-        ensure!(valid_target(&self.target), "선택한 창이 닫혔습니다");
-        let mut capture = WgcCapturer::new(&self.device, &self.context, self.target.hwnd)?;
+        ensure!(valid_target(&self.target), "선택한 공유 대상을 찾을 수 없습니다");
+        let mut capture = WgcCapturer::new(
+            &self.device, &self.context, self.target.hwnd, self.target.is_monitor,
+        )?;
         let (mut encoder, mut preset) = self.open_encoder(self.preset, false)?;
         let mut cpu = false;
         let start = Instant::now();
         let mut deadline = start;
         let mut keyframe_at = start;
         let mut can_reduce_at = start;
+        let mut last_congestion_at = start;
         let mut last = None;
         let mut pending_fresh = false;
         while !stop.load(Ordering::Acquire) {
@@ -300,13 +309,30 @@ impl CapturePump {
                 thread::park_timeout(remaining.min(Duration::from_millis(2)));
                 encoder.poll()
             } else {
-                ensure!(valid_target(&self.target), "공유하던 창이 닫혔습니다");
-                if self.reduce_quality.swap(false, Ordering::AcqRel) && now >= can_reduce_at {
-                    if let Some(next) = fallback_preset(preset) {
+                ensure!(valid_target(&self.target), "공유 대상을 더 이상 사용할 수 없습니다");
+                if self.reduce_quality.swap(false, Ordering::AcqRel) {
+                    last_congestion_at = now;
+                    if let Some(next) = fallback_preset(preset).filter(|_| now >= can_reduce_at) {
                         can_reduce_at = now + Duration::from_secs(5);
                         match self.open_encoder(next, cpu) {
                             Ok(replacement) => (encoder, preset) = replacement,
                             Err(error) => tracing::warn!(%error, "keeping current encoder"),
+                        }
+                    }
+                } else if preset != self.preset && now >= can_reduce_at
+                    && now.duration_since(last_congestion_at) >= Duration::from_secs(25)
+                {
+                    // Give each attempt a full stable interval. A failed upgrade must
+                    // neither fall back below the current preset nor retry every frame.
+                    last_congestion_at = now;
+                    if let Some(next) = step_up_preset(preset, self.preset) {
+                        match VideoEncoder::new(&self.device, &self.context, next, cpu) {
+                            Ok(replacement) => {
+                                encoder = replacement;
+                                preset = next;
+                                let _ = self.preset_tx.send(next);
+                            }
+                            Err(error) => tracing::warn!(%error, ?next, "keeping current encoder"),
                         }
                     }
                 }
@@ -335,7 +361,7 @@ impl CapturePump {
                             self.preview_seq.fetch_add(1, Ordering::Release);
                         }
                     }
-                    AcquireOutcome::Closed => bail!("공유하던 창이 닫혔습니다"),
+                    AcquireOutcome::Closed => bail!("공유 대상을 더 이상 사용할 수 없습니다"),
                 }
                 let input = last.as_ref().filter(|_| pending_fresh || encoder.needs_keyframe());
                 self.encoding
@@ -374,10 +400,7 @@ impl CapturePump {
             }
             match result {
                 Ok(Some(packet)) => {
-                    let len = packet.payload.len() as u64;
-                    if self.tx.try_send(NetCommand::SendVideoFrame(packet)).is_ok() {
-                        self.bytes_sent.fetch_add(len, Ordering::Relaxed);
-                    } else {
+                    if self.tx.try_send(NetCommand::SendVideoFrame(packet)).is_err() {
                         encoder.request_keyframe();
                     }
                 }
@@ -388,10 +411,12 @@ impl CapturePump {
                         return Err(error);
                     };
                     tracing::warn!(%error, ?preset, ?next, "lowering video preset");
+                    last_congestion_at = Instant::now();
                     (encoder, preset) = self.open_encoder(next, cpu)?;
                 }
                 Err(error) if !cpu => {
                     tracing::warn!(%error, "retrying with CPU H.264 encoder");
+                    last_congestion_at = Instant::now();
                     cpu = true;
                     (encoder, preset) = self.open_encoder(preset, true)?;
                 }
@@ -482,6 +507,8 @@ struct Feed {
     preset: Option<StreamPreset>,
     last_kf_request: Option<Instant>,
     last_packet: Option<Instant>,
+    last_frame_at: Option<Instant>,
+    pending_input_since: Option<Instant>,
     delivered: VecDeque<Instant>,
     updated: bool,
 }
@@ -499,6 +526,8 @@ impl Feed {
             preset,
             last_kf_request: None,
             last_packet: None,
+            last_frame_at: None,
+            pending_input_since: None,
             delivered: VecDeque::new(),
             updated: false,
         }
@@ -532,9 +561,34 @@ impl Feed {
             // Output queued before an overflow cannot repair the missing reference.
             self.awaiting_keyframe = self.decoder.as_ref().is_some_and(|d| d.overflowed);
             self.frame = Some(decoded);
-            self.delivered.push_back(Instant::now());
+            let now = Instant::now();
+            self.last_frame_at = Some(now);
+            self.pending_input_since = None;
+            self.delivered.push_back(now);
             self.updated = true;
         }
+    }
+
+    fn note_decoder_input(&mut self, now: Instant) {
+        self.pending_input_since.get_or_insert(now);
+    }
+
+    fn decoder_stalled(&self, now: Instant) -> bool {
+        self.pending_input_since.is_some_and(|t| now.duration_since(t) >= STALE_THRESHOLD)
+    }
+
+    fn stale_ms(&self, now: Instant) -> u32 {
+        if self.frame.is_none() {
+            return 0;
+        }
+        self.last_frame_at
+            .filter(|_| self.awaiting_keyframe)
+            .into_iter()
+            .chain(self.pending_input_since)
+            .min()
+            .map(|t| now.duration_since(t))
+            .filter(|age| *age >= STALE_THRESHOLD)
+            .map_or(0, |age| age.as_millis().min(u128::from(u32::MAX)) as u32)
     }
 
     fn delivered_fps(&mut self, now: Instant) -> f32 {
@@ -549,6 +603,7 @@ impl Feed {
     }
 
     fn begin_recovery(&mut self) {
+        self.pending_input_since = None;
         self.decoder = None;
         self.wait_for_keyframe();
     }
@@ -565,6 +620,7 @@ impl Feed {
         self.frame = None;
         self.rendered = false;
         self.last_packet = None;
+        self.last_frame_at = None;
         self.delivered.clear();
         self.updated = false;
     }
@@ -594,7 +650,10 @@ impl Feed {
             return Ok(());
         }
         match decoder.input.try_send(packet) {
-            Ok(()) => decoder.overflowed = false,
+            Ok(()) => {
+                decoder.overflowed = false;
+                self.note_decoder_input(Instant::now());
+            }
             Err(std::sync::mpsc::TrySendError::Full(_)) => {
                 decoder.overflowed = true;
                 self.wait_for_keyframe();
@@ -629,7 +688,11 @@ impl Feed {
 #[serde(tag = "type", rename_all = "camelCase")]
 enum WebAction {
     Ready,
-    DragWindow,
+    #[serde(rename_all = "camelCase")]
+    DragWindow {
+        #[serde(default)]
+        anchor_ratio: Option<f32>,
+    },
     DragResize { dir: String },
     Minimize,
     Maximize,
@@ -645,6 +708,7 @@ enum WebAction {
     StartShare,
     StopShare,
     ToggleAudio,
+    ToggleMasterMute,
     ToggleSelfPreview,
     TogglePip { enabled: bool },
     #[serde(rename_all = "camelCase")]
@@ -652,7 +716,12 @@ enum WebAction {
     SetPipOpacity { opacity: u8 },
     RefreshWindows,
     CancelPendingShare,
-    SelectWindow { hwnd: isize },
+    #[serde(rename_all = "camelCase")]
+    SelectWindow {
+        hwnd: isize,
+        #[serde(default)]
+        is_monitor: bool,
+    },
     SetQuality { preset: StreamPreset },
     #[serde(rename_all = "camelCase")]
     ToggleFocus { peer_id: String },
@@ -672,6 +741,7 @@ enum WebAction {
         split_ratio: Option<f32>,
         spotlight_ratio: Option<f32>,
         minimal_hud: Option<bool>,
+        dock_auto_hide: Option<bool>,
     },
     #[serde(rename_all = "camelCase")]
     TileRects {
@@ -708,7 +778,10 @@ struct UiStatePatch {
     live: bool,
     preset: StreamPreset,
     bitrate_mbps: String,
+    upload_mbps: String,
+    active_receivers: usize,
     game_audio: bool,
+    master_muted: bool,
     self_preview: bool,
     copied: bool,
     focused_peer_id: Option<String>,
@@ -721,7 +794,9 @@ struct UiStatePatch {
     split_ratio: f32,
     spotlight_ratio: f32,
     minimal_hud: bool,
+    dock_auto_hide: bool,
     selected_window_id: isize,
+    selected_is_monitor: bool,
     selected_window_title: String,
     saved_squads: Vec<UiSavedSquad>,
     windows: Vec<UiWindow>,
@@ -734,9 +809,7 @@ struct UiSavedSquad {
     id: String,
     name: String,
     role: &'static str,
-    members_online: usize,
     last_used: String,
-    live: bool,
 }
 
 #[derive(Serialize)]
@@ -746,12 +819,15 @@ struct UiWindow {
     title: String,
     exe: String,
     game: bool,
+    is_monitor: bool,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UiTelemetryPatch {
     bitrate_mbps: String,
+    upload_mbps: String,
+    active_receivers: usize,
     peers: Vec<UiPeerTelemetry>,
 }
 
@@ -760,6 +836,9 @@ struct UiTelemetryPatch {
 struct UiPeerTelemetry {
     id: String,
     rtt: u32,
+    path: &'static str,
+    stale_ms: u32,
+    recovering: bool,
     fps: u32,
     res: String,
     ready: bool,
@@ -793,6 +872,9 @@ fn new_squad_id(saved: &[SavedSquad]) -> String {
 }
 
 fn format_relative_time(unix: u64) -> String {
+    if unix == 0 {
+        return "사용 기록 없음".into();
+    }
     let now = now_unix();
     let diff = now.saturating_sub(unix);
     if diff < 120 {
@@ -1074,6 +1156,30 @@ impl Desktop {
         self.eval_js("window.__hgv?.requestLayout?.()");
     }
 
+    fn drag_window(&self, anchor_ratio: Option<f32>) {
+        if self.is_maximized {
+            self.video_window.set_maximized(false);
+            let size = self.video_window.outer_size();
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+                let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+                if let Some(info) = monitor_info(monitor) {
+                    let work = info.monitorInfo.rcWork;
+                    let ratio = anchor_ratio.unwrap_or(0.5).clamp(0.1, 0.9);
+                    let x = cursor.x - (size.width as f32 * ratio).round() as i32;
+                    let y = cursor.y - (20.0 * self.video_window.scale_factor()).round() as i32;
+                    self.video_window.set_outer_position(PhysicalPosition::new(
+                        x.clamp(work.left, (work.right - size.width as i32).max(work.left)),
+                        y.clamp(work.top, (work.bottom - size.height as i32).max(work.top)),
+                    ));
+                }
+            }
+            self.sync_ui_to_video();
+            self.request_layout();
+        }
+        let _ = self.ui_window.drag_window();
+    }
+
     fn set_pip(&mut self, enabled: bool) {
         if enabled {
             self.was_maximized = self.video_window.is_maximized();
@@ -1137,9 +1243,10 @@ fn parse_resize_dir(dir: &str) -> Option<ResizeDirection> {
 }
 
 enum AppWake {
+    Hotkey(i32),
     ThumbsReady {
         generation: u64,
-        thumbs: HashMap<isize, String>,
+        thumbs: HashMap<String, String>,
     },
     Network,
     PreviewFrame,
@@ -1182,11 +1289,67 @@ impl NetworkInbox {
     }
 }
 
+struct GlobalHotkeys {
+    thread: Option<thread::JoinHandle<()>>,
+    thread_id: u32,
+    f9_registered: bool,
+    f10_registered: bool,
+}
+
+impl GlobalHotkeys {
+    fn start(proxy: EventLoopProxy<AppWake>) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let thread = thread::Builder::new().name("global-hotkeys".into()).spawn(move || unsafe {
+            let mut msg = MSG::default();
+            // Ensure Drop can post WM_QUIT even before the first GetMessageW.
+            let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
+            let register = |id, vk: u16| {
+                RegisterHotKey(HWND::default(), id, MOD_NOREPEAT, u32::from(vk))
+                    .inspect_err(|error| tracing::warn!(%error, id, "using hotkey polling"))
+                    .is_ok()
+            };
+            let f9 = register(HOTKEY_F9, VK_F9.0);
+            let f10 = register(HOTKEY_F10, VK_F10.0);
+            if tx.send((GetCurrentThreadId(), f9, f10)).is_ok() && (f9 || f10) {
+                while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+                    if msg.message == WM_HOTKEY
+                        && proxy.send_event(AppWake::Hotkey(msg.wParam.0 as i32)).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            for (id, registered) in [(HOTKEY_F9, f9), (HOTKEY_F10, f10)] {
+                if registered {
+                    let _ = UnregisterHotKey(HWND::default(), id);
+                }
+            }
+        })?;
+        let (thread_id, f9_registered, f10_registered) = rx.recv()?;
+        Ok(Self { thread: Some(thread), thread_id, f9_registered, f10_registered })
+    }
+}
+
+impl Drop for GlobalHotkeys {
+    fn drop(&mut self) {
+        let Some(thread) = self.thread.take() else { return };
+        if (self.f9_registered || self.f10_registered) && !thread.is_finished() {
+            let result = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            if let Err(error) = result {
+                // Never block the UI joining a thread that might still be in GetMessageW.
+                tracing::warn!(%error, "could not signal hotkey thread");
+                return;
+            }
+        }
+        let _ = thread.join();
+    }
+}
+
 fn key_state(vk: u16) -> i16 {
     unsafe { GetAsyncKeyState(i32::from(vk)) }
 }
 
-fn f9_pressed(state: i16, hotkey_down: &mut bool) -> bool {
+fn hotkey_pressed(state: i16, hotkey_down: &mut bool) -> bool {
     let pressed = !*hotkey_down && (state < 0 || (state & 1) != 0);
     *hotkey_down = state < 0;
     pressed
@@ -1241,12 +1404,13 @@ struct App {
     last_error: Option<String>,
     notice: Option<(String, Instant)>,
     live: bool,
+    master_muted: bool,
     audio_failed: bool,
     copied: bool,
     pip_mode: bool,
     pip_peer_id: Option<PeerId>,
     windows: Vec<CaptureTarget>,
-    thumbs: HashMap<isize, String>,
+    thumbs: HashMap<String, String>,
     thumb_generation: Arc<AtomicU64>,
     start_after_select: bool,
     select_source_request: u64,
@@ -1271,9 +1435,9 @@ struct App {
     ui_ready: bool,
     ui_dirty: bool,
     last_telemetry_push: Instant,
-    last_bitrate_at: Instant,
-    bitrate_mbps: f32,
+    upload_mbps: f32,
     minimized: bool,
+    hotkeys: Option<GlobalHotkeys>,
     f9_down: bool,
     f10_down: bool,
     next_tick: Instant,
@@ -1297,6 +1461,7 @@ impl App {
             last_error: config_error,
             notice: None,
             live: false,
+            master_muted: false,
             audio_failed: false,
             copied: false,
             pip_mode: false,
@@ -1327,9 +1492,9 @@ impl App {
             ui_ready: false,
             ui_dirty: true,
             last_telemetry_push: now,
-            last_bitrate_at: now,
-            bitrate_mbps: 0.0,
+            upload_mbps: 0.0,
             minimized: false,
+            hotkeys: None,
             f9_down: false,
             f10_down: false,
             next_tick: now,
@@ -1442,7 +1607,7 @@ impl App {
         self.audio_failed = false;
         self.capture = None;
         self.audio = None;
-        self.bitrate_mbps = 0.0;
+        self.upload_mbps = 0.0;
         self.metadata();
         self.mark_ui_dirty();
         self.redraw_video();
@@ -1452,13 +1617,13 @@ impl App {
         if !self.live {
             return Ok(());
         }
-        let target = self.selected.as_ref().context("공유할 창을 선택하세요")?;
-        ensure!(valid_target(target), "선택한 창이 닫혔습니다");
+        let target = self.selected.as_ref().context("공유할 창이나 모니터를 선택하세요")?;
+        ensure!(valid_target(target), "선택한 공유 대상을 찾을 수 없습니다");
         let need_capture = self.receivers > 0 || self.preview_demand();
         let renderer = self.desktop.as_ref().and_then(|d| d.renderer.as_ref());
         if !need_capture {
             self.capture = None;
-            self.bitrate_mbps = 0.0;
+            self.upload_mbps = 0.0;
         } else if let (None, Some(renderer)) = (&self.capture, renderer) {
             self.capture = Some(CaptureWorker::start(
                 renderer,
@@ -1469,10 +1634,10 @@ impl App {
                 Arc::new(AtomicUsize::new(self.receivers)),
                 self.proxy.clone(),
             )?);
-            self.last_bitrate_at = Instant::now();
+            self.upload_mbps = 0.0;
         }
         let listeners = matches!(&self.room, RoomState::Active(room) if !room.peers.is_empty());
-        if !self.config.share_game_audio || self.audio_failed || !listeners {
+        if target.pid == 0 || !self.config.share_game_audio || self.audio_failed || !listeners {
             self.audio = None;
         } else if self.audio.is_none() {
             self.audio = Some(GameAudioCapturer::start(
@@ -1518,11 +1683,13 @@ impl App {
         }
     }
 
-    fn select_window(&mut self, hwnd: isize) {
+    fn select_window(&mut self, hwnd: isize, is_monitor: bool) {
         let start_after_select = std::mem::take(&mut self.start_after_select);
-        let Some(target) = self.windows.iter().find(|w| w.hwnd == hwnd && valid_target(w)).cloned() else {
+        let Some(target) = self.windows.iter()
+            .find(|w| w.hwnd == hwnd && w.is_monitor == is_monitor && valid_target(w)).cloned()
+        else {
             self.refresh_windows(true);
-            self.last_error = Some("선택한 창이 닫혔습니다".into());
+            self.last_error = Some("선택한 공유 대상을 찾을 수 없습니다".into());
             self.mark_ui_dirty();
             return;
         };
@@ -1553,7 +1720,7 @@ impl App {
     }
 
     fn load_thumbnails(&self) {
-        let targets: Vec<_> = self.windows.iter().take(12).cloned().collect();
+        let targets: Vec<_> = self.windows.iter().take(24).cloned().collect();
         let current = self.thumb_generation.clone();
         let generation = current.load(Ordering::Acquire);
         let proxy = self.proxy.clone();
@@ -1564,8 +1731,13 @@ impl App {
                     return;
                 }
                 if valid_target(&target) {
-                    if let Some(url) = capture_window_thumbnail(target.hwnd) {
-                        thumbs.insert(target.hwnd, url);
+                    let (key, url) = if target.is_monitor {
+                        (format!("m{}", target.hwnd), capture_monitor_thumbnail(target.hwnd))
+                    } else {
+                        (target.hwnd.to_string(), capture_window_thumbnail(target.hwnd))
+                    };
+                    if let Some(url) = url {
+                        thumbs.insert(key, url);
                     }
                 }
             }
@@ -1577,6 +1749,7 @@ impl App {
     }
 
     fn clear_session(&mut self) {
+        self.hotkeys = None;
         self.notice = None;
         self.start_after_select = false;
         self.pending_squad_id = None;
@@ -1598,7 +1771,7 @@ impl App {
         self.live = false;
         self.sync_preview_visibility();
         self.audio_failed = false;
-        self.bitrate_mbps = 0.0;
+        self.upload_mbps = 0.0;
         self.copied = false;
         self.copied_until = None;
         if self.pip_mode {
@@ -1615,6 +1788,7 @@ impl App {
     }
 
     fn leave(&mut self) {
+        self.master_muted = false;
         self.clear_session();
         self.peer_prefs.clear();
         let _ = self.tx.try_send(NetCommand::LeaveRoom);
@@ -1710,7 +1884,7 @@ impl App {
                 }
                 self.peer_prefs.insert(id.clone(), PeerPrefs::from(&*peer));
                 if let Some(mixer) = &self.mixer {
-                    apply_gain(mixer, peer);
+                    apply_gain(mixer, peer, self.master_muted);
                 }
             }
         }
@@ -1787,8 +1961,10 @@ impl App {
 
     fn enter_room(&mut self, self_id: PeerId, ticket: String, squad_name: String, is_host: bool) {
         self.feeds.clear();
-        self.f9_down = key_state(VK_F9.0) < 0;
-        self.f10_down = key_state(VK_F10.0) < 0;
+        self.hotkeys = GlobalHotkeys::start(self.proxy.clone())
+            .inspect_err(|error| tracing::warn!(%error, "hotkey thread unavailable")).ok();
+        self.f9_down = !self.hotkeys.as_ref().is_some_and(|h| h.f9_registered) && key_state(VK_F9.0) < 0;
+        self.f10_down = !self.hotkeys.as_ref().is_some_and(|h| h.f10_registered) && key_state(VK_F10.0) < 0;
         self.next_tick = Instant::now() + HOTKEY_INTERVAL;
         let saved_id = self
             .pending_squad_id
@@ -1849,14 +2025,9 @@ impl App {
                     d.reveal();
                 }
             }
-            WebAction::DragWindow => {
+            WebAction::DragWindow { anchor_ratio } => {
                 if let Some(d) = &self.desktop {
-                    if d.is_maximized {
-                        d.video_window.set_maximized(false);
-                        d.sync_ui_to_video();
-                        d.request_layout();
-                    }
-                    let _ = d.ui_window.drag_window();
+                    d.drag_window(anchor_ratio);
                 }
             }
             WebAction::DragResize { dir } => {
@@ -1902,6 +2073,9 @@ impl App {
             WebAction::StartShare => self.set_sharing(true),
             WebAction::StopShare => self.set_sharing(false),
             WebAction::ToggleAudio => {
+                if self.selected.as_ref().is_some_and(|w| w.is_monitor) {
+                    return;
+                }
                 self.config.share_game_audio = self.audio_failed || !self.config.share_game_audio;
                 self.audio_failed = false;
                 self.last_error = None;
@@ -1923,7 +2097,7 @@ impl App {
             }
             WebAction::RefreshWindows => self.refresh_windows(true),
             WebAction::CancelPendingShare => self.start_after_select = false,
-            WebAction::SelectWindow { hwnd } => self.select_window(hwnd),
+            WebAction::SelectWindow { hwnd, is_monitor } => self.select_window(hwnd, is_monitor),
             WebAction::SetQuality { preset } => {
                 if preset != self.config.preset || preset != self.active_preset() {
                     self.config.preset = preset;
@@ -1964,11 +2138,22 @@ impl App {
                     }
                 }
             }
+            WebAction::ToggleMasterMute => {
+                if let RoomState::Active(room) = &self.room {
+                    self.master_muted = !self.master_muted;
+                    if let Some(mixer) = &self.mixer {
+                        for peer in &room.peers {
+                            apply_gain(mixer, peer, self.master_muted);
+                        }
+                    }
+                    self.mark_ui_dirty();
+                }
+            }
             WebAction::Mute { peer_id } => self.gain(&PeerId(peer_id), None),
             WebAction::Gain { peer_id, gain } => self.gain(&PeerId(peer_id), Some(gain)),
             WebAction::SetViewPrefs {
                 view_layout, split_direction, video_fit, include_self_in_grid,
-                split_ratio, spotlight_ratio, minimal_hud,
+                split_ratio, spotlight_ratio, minimal_hud, dock_auto_hide,
             } => {
                 let previous_demand = self.preview_demand();
                 let c = &mut self.config;
@@ -1982,6 +2167,7 @@ impl App {
                 c.split_ratio = split_ratio.unwrap_or(c.split_ratio);
                 c.spotlight_ratio = spotlight_ratio.unwrap_or(c.spotlight_ratio);
                 c.minimal_hud = minimal_hud.unwrap_or(c.minimal_hud);
+                c.dock_auto_hide = dock_auto_hide.unwrap_or(c.dock_auto_hide);
                 c.normalize_view();
                 if let Some(fit) = video_fit.filter(|fit| *fit != c.video_fit) {
                     c.video_fit = fit;
@@ -2019,16 +2205,27 @@ impl App {
     }
 
     fn peer_telemetry(&self, peer: &RemotePeer) -> UiPeerTelemetry {
+        let feed = self.feeds.get(&peer.id);
+        let stale_ms = feed
+            .filter(|f| eligible_remote(peer) && !f.remote_paused)
+            .map_or(0, |f| f.stale_ms(Instant::now()));
         UiPeerTelemetry {
+            path: match peer.direct_p2p {
+                Some(true) => "direct",
+                Some(false) => "relay",
+                None => "",
+            },
+            stale_ms,
+            recovering: stale_ms > 0,
             id: peer.id.0.clone(),
             rtt: peer.rtt_ms,
-            fps: if self.feeds.get(&peer.id).is_some_and(|feed| feed.remote_paused) {
+            fps: if feed.is_some_and(|feed| feed.remote_paused) {
                 0
             } else {
                 peer.fps.round() as u32
             },
             res: if peer.height > 0 { format!("{}p", peer.height) } else { String::new() },
-            ready: self.feeds.get(&peer.id).is_some_and(|feed| feed.rendered),
+            ready: feed.is_some_and(|feed| feed.rendered),
         }
     }
 
@@ -2037,7 +2234,9 @@ impl App {
             return;
         };
         let patch = UiTelemetryPatch {
-            bitrate_mbps: format!("{:.1}", self.bitrate_mbps),
+            bitrate_mbps: format!("{:.1}", self.upload_mbps / self.receivers.max(1) as f32),
+            upload_mbps: format!("{:.1}", self.upload_mbps),
+            active_receivers: self.receivers,
             peers: room.peers.iter().map(|peer| self.peer_telemetry(peer)).collect(),
         };
         if let Ok(json) = serde_json::to_string(&patch) {
@@ -2083,20 +2282,18 @@ impl App {
                 id: s.id.clone(),
                 name: s.name.clone(),
                 role: if s.is_host { "방장" } else { "팀원" },
-                members_online: 0,
                 last_used: format_relative_time(s.last_used_unix),
-                live: false,
             })
             .collect();
         let windows = self
             .windows
             .iter()
-            .take(20)
             .map(|w| UiWindow {
                 id: w.hwnd,
                 title: w.title.clone(),
                 exe: w.exe_name.clone(),
                 game: w.is_game_priority,
+                is_monitor: w.is_monitor,
             })
             .collect();
         let patch = UiStatePatch {
@@ -2110,8 +2307,12 @@ impl App {
             notice: self.notice.as_ref().map(|(text, _)| text.clone()).unwrap_or_default(),
             live: self.live,
             preset: self.active_preset(),
-            bitrate_mbps: format!("{:.1}", self.bitrate_mbps),
-            game_audio: self.config.share_game_audio && !self.audio_failed,
+            bitrate_mbps: format!("{:.1}", self.upload_mbps / self.receivers.max(1) as f32),
+            upload_mbps: format!("{:.1}", self.upload_mbps),
+            active_receivers: self.receivers,
+            master_muted: self.master_muted,
+            game_audio: self.config.share_game_audio && !self.audio_failed
+                && !self.selected.as_ref().is_some_and(|w| w.is_monitor),
             self_preview: self.config.self_preview,
             copied: self.copied,
             focused_peer_id,
@@ -2124,6 +2325,8 @@ impl App {
             split_ratio: self.config.split_ratio,
             spotlight_ratio: self.config.spotlight_ratio,
             minimal_hud: self.config.minimal_hud,
+            dock_auto_hide: self.config.dock_auto_hide,
+            selected_is_monitor: self.selected.as_ref().is_some_and(|w| w.is_monitor),
             selected_window_id: self.selected.as_ref().map_or(0, |w| w.hwnd),
             selected_window_title: self.selected.as_ref().filter(|w| valid_target(w))
                 .map(|w| w.title.clone()).unwrap_or_default(),
@@ -2181,13 +2384,15 @@ impl App {
                 if let RoomState::Active(room) = &mut self.room {
                     room.upsert_peer(peer_id.clone(), name.chars().take(24).collect());
                     if let Some(peer) = room.peers.iter_mut().find(|p| p.id == peer_id) {
+                        peer.direct_p2p = None;
+                        peer.rtt_ms = 0;
                         if let Some(prefs) = self.peer_prefs.get(&peer_id) {
                             peer.set_audio_volume(prefs.audio_volume);
                             peer.audio_muted_by_me = prefs.audio_muted;
                             peer.video_paused_by_me = prefs.video_paused_by_me;
                         }
                         if let Some(mixer) = &self.mixer {
-                            apply_gain(mixer, peer);
+                            apply_gain(mixer, peer, self.master_muted);
                         }
                         self.feeds.insert(peer_id, Feed::new(None));
                     }
@@ -2222,7 +2427,7 @@ impl App {
                         peer.audio_live = audio_live;
                         if let Some(mixer) = &self.mixer {
                             if audio_live {
-                                apply_gain(mixer, peer);
+                                apply_gain(mixer, peer, self.master_muted);
                             } else {
                                 mixer.remove_peer(&peer_id);
                             }
@@ -2249,10 +2454,11 @@ impl App {
                 self.mark_ui_dirty();
                 self.redraw_video();
             }
-            NetEvent::PeerRtt { peer_id, rtt_ms } => {
+            NetEvent::PeerRtt { peer_id, rtt_ms, direct_p2p } => {
                 if let RoomState::Active(room) = &mut self.room {
                     if let Some(peer) = room.peers.iter_mut().find(|p| p.id == peer_id) {
                         peer.rtt_ms = rtt_ms;
+                        peer.direct_p2p = direct_p2p;
                     }
                 }
             }
@@ -2272,7 +2478,15 @@ impl App {
                     capture.keyframe.store(true, Ordering::Release);
                 }
             }
+            NetEvent::VideoUploadMbps(mbps) => {
+                if self.live && self.receivers > 0 {
+                    self.upload_mbps = mbps;
+                }
+            }
             NetEvent::ActiveVideoReceiversChanged(count) => {
+                if count != self.receivers {
+                    self.upload_mbps = 0.0;
+                }
                 self.receivers = count;
                 if let Some(capture) = &self.capture {
                     capture.active_receivers.store(count, Ordering::Relaxed);
@@ -2297,16 +2511,15 @@ impl App {
                 }
             }
             NetEvent::AudioPacketReceived { peer_id, packet } => {
-                if self
-                    .peer(&peer_id)
-                    .is_some_and(|p| p.audio_live && !p.audio_muted_by_me)
+                if !self.master_muted
+                    && self.peer(&peer_id).is_some_and(|p| p.audio_live && !p.audio_muted_by_me)
                 {
                     if self.mixer.is_none() {
                         match SquadAudioMixer::start() {
                             Ok(mixer) => {
                                 if let RoomState::Active(room) = &self.room {
                                     for peer in &room.peers {
-                                        apply_gain(&mixer, peer);
+                                        apply_gain(&mixer, peer, self.master_muted);
                                     }
                                 }
                                 self.mixer = Some(mixer);
@@ -2334,7 +2547,7 @@ impl App {
         if self.selected.as_ref().is_some_and(|target| !valid_target(target)) {
             if self.live {
                 self.stop();
-                self.last_error = Some("공유하던 창이 닫혔습니다".into());
+                self.last_error = Some("공유 대상을 더 이상 사용할 수 없습니다".into());
             }
             self.selected = None;
             self.mark_ui_dirty();
@@ -2360,8 +2573,13 @@ impl App {
             self.metadata();
             self.mark_ui_dirty();
         }
-        if self.mixer.as_ref().is_some_and(SquadAudioMixer::failed) && self.last_error.is_none() {
-            self.last_error = Some("기본 오디오 출력 장치를 확인하세요".into());
+        const OUTPUT_ERROR: &str = "기본 오디오 출력 장치를 확인하세요";
+        let unavailable = self.mixer.as_ref().is_some_and(|m| m.failed() || m.degraded());
+        if unavailable && self.last_error.is_none() {
+            self.last_error = Some(OUTPUT_ERROR.into());
+            self.mark_ui_dirty();
+        } else if !unavailable && self.last_error.as_deref() == Some(OUTPUT_ERROR) {
+            self.last_error = None;
             self.mark_ui_dirty();
         }
     }
@@ -2387,7 +2605,7 @@ impl App {
         }
         let mut changed = false;
         for peer in &mut room.peers {
-            if peer.video_paused_by_me {
+            if !eligible_remote(peer) {
                 continue;
             }
             let id = &peer.id;
@@ -2403,6 +2621,10 @@ impl App {
                     return false;
                 }
                 feed.recover(error);
+            }
+            if feed.decoder_stalled(now) {
+                feed.recover(anyhow::anyhow!("decoder stalled"));
+                feed.last_kf_request = None;
             }
             peer.fps = feed.delivered_fps(now);
             // Decode through the grace period, but don't repaint a hidden feed.
@@ -2432,7 +2654,7 @@ impl App {
         const NOTICE: &str = "그래픽 장치를 복구하고 있습니다. 잠시 후 화면이 다시 표시됩니다";
         let Some(desktop) = &mut self.desktop else { return };
         self.capture = None;
-        self.bitrate_mbps = 0.0;
+        self.upload_mbps = 0.0;
         for feed in self.feeds.values_mut() {
             // Textures created by the removed device cannot be reused on another device.
             feed.reset();
@@ -2535,10 +2757,14 @@ impl App {
         if now >= self.next_tick {
             let in_room = matches!(self.room, RoomState::Active(_));
             self.next_tick = now + if in_room { HOTKEY_INTERVAL } else { LOBBY_INTERVAL };
-            if in_room && f9_pressed(key_state(VK_F9.0), &mut self.f9_down) {
+            if in_room && !self.hotkeys.as_ref().is_some_and(|h| h.f9_registered)
+                && hotkey_pressed(key_state(VK_F9.0), &mut self.f9_down)
+            {
                 self.set_sharing(!self.live);
             }
-            if in_room && f9_pressed(key_state(VK_F10.0), &mut self.f10_down) {
+            if in_room && !self.hotkeys.as_ref().is_some_and(|h| h.f10_registered)
+                && hotkey_pressed(key_state(VK_F10.0), &mut self.f10_down)
+            {
                 self.set_pip(!self.pip_mode);
             }
             if let Some(d) = &self.desktop {
@@ -2556,14 +2782,6 @@ impl App {
                 self.copied_until = None;
                 self.copied = false;
                 self.mark_ui_dirty();
-            }
-            if let Some(capture) = &self.capture {
-                let elapsed = now.duration_since(self.last_bitrate_at).as_secs_f32();
-                if elapsed >= 1.0 {
-                    let bytes = capture.take_bytes_sent();
-                    self.bitrate_mbps = (bytes as f32 * 8.0) / (elapsed * 1_000_000.0);
-                    self.last_bitrate_at = now;
-                }
             }
             if self.save_at.is_none() && self.config.save_error().is_none() && self.config != self.saved {
                 self.save_at = Some(now + Duration::from_millis(450));
@@ -2608,13 +2826,23 @@ impl App {
     }
 }
 
-fn apply_gain(mixer: &SquadAudioMixer, peer: &RemotePeer) {
-    mixer.set_peer_gain(&peer.id, peer.audio_muted_by_me, peer.audio_volume);
+fn apply_gain(mixer: &SquadAudioMixer, peer: &RemotePeer, master_muted: bool) {
+    let effective_muted = master_muted || peer.audio_muted_by_me;
+    mixer.set_peer_gain(&peer.id, effective_muted, peer.audio_volume);
 }
 
 impl ApplicationHandler<AppWake> for App {
     fn user_event(&mut self, events: &ActiveEventLoop, event: AppWake) {
         match event {
+            AppWake::Hotkey(id) => {
+                if matches!(self.room, RoomState::Active(_)) {
+                    match id {
+                        HOTKEY_F9 => self.set_sharing(!self.live),
+                        HOTKEY_F10 => self.set_pip(!self.pip_mode),
+                        _ => {}
+                    }
+                }
+            }
             AppWake::PreviewFrame => {
                 self.preview_signals.wake_queued.store(false, Ordering::Release);
             }
@@ -2772,10 +3000,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quality_step_up_moves_one_level_and_stops_at_target() {
+        let presets = StreamPreset::ALL;
+        for (i, &current) in presets.iter().enumerate() {
+            for (j, &target) in presets.iter().enumerate() {
+                let expected = if i < j { Some(presets[i + 1]) } else { None };
+                assert_eq!(step_up_preset(current, target), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn static_desktop_wake_starts_a_fresh_decode_deadline() {
+        let mut feed = Feed::new(Some(StreamPreset::P1080Fps60));
+        let start = Instant::now();
+        feed.last_frame_at = Some(start);
+        feed.awaiting_keyframe = false;
+        let wake = start + Duration::from_secs(10);
+        feed.note_decoder_input(wake);
+        assert!(!feed.decoder_stalled(wake));
+        assert!(!feed.decoder_stalled(wake + Duration::from_millis(2499)));
+    }
+
+    #[test]
+    fn queued_packets_without_output_stall_before_and_after_first_frame() {
+        let start = Instant::now();
+        for last in [None, Some(start)] {
+            let mut feed = Feed::new(Some(StreamPreset::P1080Fps60));
+            feed.last_frame_at = last;
+            feed.awaiting_keyframe = last.is_none();
+            for ms in [0, 1000, 2000, 2499] {
+                let now = start + Duration::from_millis(ms);
+                feed.note_decoder_input(now);
+                assert!(!feed.decoder_stalled(now));
+            }
+            let deadline = start + Duration::from_millis(2500);
+            assert!(feed.decoder_stalled(deadline));
+            feed.begin_recovery();
+            assert!(!feed.decoder_stalled(deadline));
+            feed.note_decoder_input(deadline);
+            feed.reset();
+            assert_eq!(feed.pending_input_since, None);
+            assert_eq!(feed.last_frame_at, None);
+        }
+    }
+
+    #[test]
     fn smart_share_requires_exactly_one_allowlisted_window() {
         let target = |hwnd, exe_name: &str, is_game_priority| CaptureTarget {
             hwnd,
             pid: 1,
+            is_monitor: false,
             title: String::new(),
             exe_name: exe_name.into(),
             is_game_priority,
@@ -2792,13 +3067,13 @@ mod tests {
     #[test]
     fn f9_accepts_short_taps_and_ignores_repeats_until_release() {
         let mut down = true;
-        assert!(!f9_pressed(i16::MIN | 1, &mut down));
-        assert!(!f9_pressed(0, &mut down));
-        assert!(f9_pressed(1, &mut down));
-        assert!(f9_pressed(i16::MIN, &mut down));
-        assert!(!f9_pressed(i16::MIN | 1, &mut down));
-        assert!(!f9_pressed(0, &mut down));
-        assert!(f9_pressed(i16::MIN | 1, &mut down));
+        assert!(!hotkey_pressed(i16::MIN | 1, &mut down));
+        assert!(!hotkey_pressed(0, &mut down));
+        assert!(hotkey_pressed(1, &mut down));
+        assert!(hotkey_pressed(i16::MIN, &mut down));
+        assert!(!hotkey_pressed(i16::MIN | 1, &mut down));
+        assert!(!hotkey_pressed(0, &mut down));
+        assert!(hotkey_pressed(i16::MIN | 1, &mut down));
     }
 
     #[test]
@@ -2806,6 +3081,7 @@ mod tests {
         let mut feed = Feed::new(Some(StreamPreset::P1080Fps60));
         let start = Instant::now();
         feed.last_packet = Some(start);
+        feed.note_decoder_input(start);
         feed.rendered = true;
         assert_eq!(feed.update_subscription(start, false, true, false), None);
         assert_eq!(feed.hide_pause_at, Some(start + Duration::from_secs(2)));
@@ -2821,6 +3097,7 @@ mod tests {
         assert_eq!(feed.update_subscription(end, false, true, false), Some(true));
         assert!(feed.remote_paused && !feed.rendered);
         assert!(feed.hide_pause_at.is_none() && feed.last_packet.is_none());
+        assert!(feed.pending_input_since.is_none());
         assert!(!feed.request_due(end));
         assert_eq!(feed.update_subscription(end, false, true, false), None);
         assert_eq!(feed.update_subscription(end, false, true, true), Some(false));
@@ -2933,7 +3210,9 @@ mod tests {
     fn web_ipc_actions_deserialize_cleanly() {
         let cases = [
             (r#"{"type":"ready"}"#, WebAction::Ready),
-            (r#"{"type":"dragWindow"}"#, WebAction::DragWindow),
+            (r#"{"type":"dragWindow"}"#, WebAction::DragWindow { anchor_ratio: None }),
+            (r#"{"type":"dragWindow","anchorRatio":0.8}"#,
+                WebAction::DragWindow { anchor_ratio: Some(0.8) }),
             (r#"{"type":"dragResize","dir":"se"}"#, WebAction::DragResize { dir: "se".into() }),
             (r#"{"type":"minimize"}"#, WebAction::Minimize),
             (r#"{"type":"maximize"}"#, WebAction::Maximize),
@@ -2957,6 +3236,7 @@ mod tests {
             (r#"{"type":"startShare"}"#, WebAction::StartShare),
             (r#"{"type":"stopShare"}"#, WebAction::StopShare),
             (r#"{"type":"toggleAudio"}"#, WebAction::ToggleAudio),
+            (r#"{"type":"toggleMasterMute"}"#, WebAction::ToggleMasterMute),
             (r#"{"type":"toggleSelfPreview"}"#, WebAction::ToggleSelfPreview),
             (r#"{"type":"togglePip","enabled":true}"#, WebAction::TogglePip { enabled: true }),
             (
@@ -2967,7 +3247,9 @@ mod tests {
             (r#"{"type":"setPipOpacity","opacity":75}"#, WebAction::SetPipOpacity { opacity: 75 }),
             (r#"{"type":"refreshWindows"}"#, WebAction::RefreshWindows),
             (r#"{"type":"cancelPendingShare"}"#, WebAction::CancelPendingShare),
-            (r#"{"type":"selectWindow","hwnd":42}"#, WebAction::SelectWindow { hwnd: 42 }),
+            (r#"{"type":"selectWindow","hwnd":42,"isMonitor":true}"#,
+                WebAction::SelectWindow { hwnd: 42, is_monitor: true }),
+            (r#"{"type":"selectWindow","hwnd":42}"#, WebAction::SelectWindow { hwnd: 42, is_monitor: false }),
             (
                 r#"{"type":"setQuality","preset":"P720Fps30"}"#,
                 WebAction::SetQuality { preset: StreamPreset::P720Fps30 },
@@ -2988,11 +3270,11 @@ mod tests {
                 WebAction::Gain { peer_id: "p1".into(), gain: 1.25 },
             ),
             (
-                r#"{"type":"setViewPrefs","videoFit":"Cover","minimalHud":true}"#,
+                r#"{"type":"setViewPrefs","videoFit":"Cover","minimalHud":true,"dockAutoHide":false}"#,
                 WebAction::SetViewPrefs {
                     view_layout: None, split_direction: None, video_fit: Some(VideoFit::Cover),
                     include_self_in_grid: None, split_ratio: None, spotlight_ratio: None,
-                    minimal_hud: Some(true),
+                    minimal_hud: Some(true), dock_auto_hide: Some(false),
                 },
             ),
             (r#"{"type":"dismissError"}"#, WebAction::DismissError),
@@ -3062,6 +3344,7 @@ mod tests {
 
         let telemetry = || UiPeerTelemetry {
             id: "p1".into(), rtt: 28, fps: 30, res: "720p".into(), ready: true,
+            path: "direct", stale_ms: 0, recovering: false,
         };
         let patch = UiStatePatch {
             self_id: "me".into(),
@@ -3075,7 +3358,12 @@ mod tests {
             live: true,
             preset: StreamPreset::P720Fps30,
             bitrate_mbps: "2.5".into(),
+            upload_mbps: "5.0".into(),
             game_audio: true,
+            master_muted: true,
+            active_receivers: 2,
+            dock_auto_hide: true,
+            selected_is_monitor: false,
             self_preview: false,
             copied: false,
             focused_peer_id: None,
@@ -3092,36 +3380,45 @@ mod tests {
             selected_window_title: "game".into(),
             saved_squads: vec![UiSavedSquad {
                 id: "s".into(), name: "team".into(), role: "방장",
-                members_online: 0, last_used: "now".into(), live: false,
+                last_used: "now".into(),
             }],
             windows: vec![UiWindow {
-                id: 42, title: "game".into(), exe: "x.exe".into(), game: true,
+                id: 42, title: "game".into(), exe: "x.exe".into(), game: true, is_monitor: false,
             }],
             peers: vec![UiPeer {
                 telemetry: telemetry(), name: "a".into(), volume: 80,
                 muted: false, paused: false, video_live: true,
             }],
         };
+        let expected_peer = json!({
+            "id":"p1","rtt":28,"fps":30,"res":"720p","ready":true,"name":"a",
+            "path":"direct","staleMs":0,"recovering":false,
+            "volume":80,"muted":false,"paused":false,"videoLive":true
+        });
         assert_eq!(to_value(patch).unwrap(), json!({
             "selfId":"me", "isMaximized":true, "selectSourceRequest":7, "mode":"room",
             "squadName":"team", "nickname":"player", "error":"", "notice":"방장 변경", "live":true,
-            "preset":"P720Fps30", "bitrateMbps":"2.5", "gameAudio":true,
+            "preset":"P720Fps30", "bitrateMbps":"2.5","uploadMbps":"5.0", "gameAudio":true,
+            "masterMuted":true, "activeReceivers":2, "dockAutoHide":true, "selectedIsMonitor":false,
             "selfPreview":false, "copied":false, "focusedPeerId":null, "pipMode":false,
             "pipOpacity":95, "selectedWindowId":42, "selectedWindowTitle":"game",
             "viewLayout":"auto", "splitDirection":"auto", "videoFit":"Contain",
             "includeSelfInGrid":false, "splitRatio":0.5, "spotlightRatio":0.75, "minimalHud":false,
-            "savedSquads":[{"id":"s","name":"team","role":"방장","membersOnline":0,
-                "lastUsed":"now","live":false}],
-            "windows":[{"id":42,"title":"game","exe":"x.exe","game":true}],
-            "peers":[{"id":"p1","rtt":28,"fps":30,"res":"720p","ready":true,"name":"a",
-                "volume":80,"muted":false,"paused":false,"videoLive":true}]
+            "savedSquads":[{"id":"s","name":"team","role":"방장","lastUsed":"now"}],
+            "windows":[{"id":42,"title":"game","exe":"x.exe","game":true,"isMonitor":false}],
+            "peers":[expected_peer]
         }));
-        let stats = UiTelemetryPatch { bitrate_mbps: "2.5".into(), peers: vec![telemetry()] };
+        let stats = UiTelemetryPatch {
+            bitrate_mbps: "2.5".into(), upload_mbps: "5.0".into(),
+            active_receivers: 2, peers: vec![telemetry()],
+        };
         assert_eq!(to_value(stats).unwrap(), json!({
-            "bitrateMbps":"2.5","peers":[{"id":"p1","rtt":28,"fps":30,"res":"720p","ready":true}]
+            "bitrateMbps":"2.5","uploadMbps":"5.0","activeReceivers":2,
+            "peers":[{"id":"p1","rtt":28,"fps":30,"res":"720p","ready":true,
+                "path":"direct","staleMs":0,"recovering":false}]
         }));
         let url = "data:image/png;base64,AA==";
-        let thumbs = HashMap::from([(42_isize, url.to_owned())]);
+        let thumbs = HashMap::from([("42".to_owned(), url.to_owned())]);
         assert_eq!(to_value(thumbs).unwrap(), json!({"42":url}));
     }
 }

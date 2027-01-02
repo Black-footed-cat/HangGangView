@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::worker::Worker;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use hanggang_core::{
     audio_codec::{decode_stereo_i16, encode_stereo_i16, f32_to_i16_interleaved, i16_to_f32_interleaved},
     domain::PeerId,
@@ -34,6 +34,36 @@ fn audio_worker(name: &str, run: impl FnOnce(&AtomicBool) -> Result<()> + Send +
     })
 }
 
+// Worker::drop unparks this thread, including during an unplug/reconnect delay.
+fn retry_audio(
+    stop: &AtomicBool, max_retries: Option<u32>, degraded: Option<&AtomicBool>,
+    mut open: impl FnMut(&mut Option<Instant>) -> Result<()>,
+) -> Result<()> {
+    let mut retries = 0u32;
+    while !stop.load(Ordering::Acquire) {
+        let mut running_since = None;
+        let Err(error) = open(&mut running_since) else { break };
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        // Slow failed activation must still exhaust the capture retry budget.
+        if running_since.is_some_and(|start| start.elapsed() >= Duration::from_secs(5)) {
+            retries = 0;
+        }
+        if let Some(flag) = degraded.filter(|_| retries >= 1) {
+            flag.store(true, Ordering::Release);
+        }
+        if max_retries.is_some_and(|limit| retries >= limit) {
+            return Err(error);
+        }
+        let delay_ms = (400u64 << retries.min(3)).min(2000);
+        tracing::warn!(%error, delay_ms, "reopening audio device");
+        retries = retries.saturating_add(1);
+        std::thread::park_timeout(Duration::from_millis(delay_ms));
+    }
+    Ok(())
+}
+
 fn format() -> WaveFormat {
     WaveFormat::new(32, 32, &SampleType::Float, 48_000, 2, None)
 }
@@ -47,56 +77,66 @@ impl GameAudioCapturer {
         seq: Arc<AtomicU32>,
     ) -> Result<Self> {
         audio_worker("game-audio", move |stop| {
-            // wasapi 0.22 activates synchronously. Never fall back to desktop audio.
-            let mut client = AudioClient::new_application_loopback_client(target_pid, true)?;
-            let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 100_000 };
-            client.initialize_client(&format(), &Direction::Capture, &mode)?;
-            let event = client.set_get_eventhandle()?;
-            let capture = client.get_audiocaptureclient()?;
-            let mut pending = VecDeque::with_capacity(SAMPLES * 8);
-            let mut pcm = [0.0; SAMPLES];
-            client.start_stream()?;
-            while !stop.load(Ordering::Acquire) {
-                match event.wait_for_event(40) {
-                    Ok(()) => {}
-                    Err(WasapiError::EventTimeout) => continue,
-                    Err(error) => return Err(error.into()),
-                }
-                while capture.get_next_packet_size()?.unwrap_or(0) > 0 && !stop.load(Ordering::Acquire) {
-                    let start = pending.len();
-                    let info = capture.read_from_device_to_deque(&mut pending)?;
-                    if info.flags.silent {
-                        // Preserve any partial block left by the preceding packet.
-                        pending.make_contiguous()[start..].fill(0);
-                    }
-                    while pending.len() >= SAMPLES * 4 {
-                        let block = &pending.make_contiguous()[..SAMPLES * 4];
-                        for (dest, bytes) in pcm.iter_mut().zip(block.as_chunks::<4>().0) {
-                            *dest = f32::from_le_bytes(*bytes);
-                        }
-                        pending.drain(..SAMPLES * 4);
-                        if stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if let Ok(permit) = net_tx.try_reserve() {
-                            let packet = AudioFramePacket {
-                                channels: 2, sample_rate_khz: 48, samples_per_channel: FRAMES as u16,
-                                seq: seq.fetch_add(1, Ordering::Relaxed),
-                                payload: encode_stereo_i16(&f32_to_i16_interleaved(&pcm)).into(),
-                            };
-                            permit.send(NetCommand::SendAudioPacket(packet));
-                        }
-                    }
-                }
-            }
-            client.stop_stream()?;
-            Ok(())
+            retry_audio(stop, Some(3), None, |started| {
+                capture_game_audio(stop, target_pid, &net_tx, &seq, started)
+            })
         }).map(Self)
     }
 
     pub fn failed(&self) -> bool {
         self.0.finished()
     }
+}
+
+fn capture_game_audio(
+    stop: &AtomicBool, target_pid: u32, net_tx: &mpsc::Sender<NetCommand>, seq: &AtomicU32,
+    running_since: &mut Option<Instant>,
+) -> Result<()> {
+    // wasapi 0.22 activates synchronously. Never fall back to desktop audio.
+    let mut client = AudioClient::new_application_loopback_client(target_pid, true)?;
+    let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 100_000 };
+    client.initialize_client(&format(), &Direction::Capture, &mode)?;
+    let event = client.set_get_eventhandle()?;
+    let capture = client.get_audiocaptureclient()?;
+    let mut pending = VecDeque::with_capacity(SAMPLES * 8);
+    let mut pcm = [0.0; SAMPLES];
+    client.start_stream()?;
+    *running_since = Some(Instant::now());
+    while !stop.load(Ordering::Acquire) {
+        match event.wait_for_event(40) {
+            Ok(()) => {}
+            Err(WasapiError::EventTimeout) => continue,
+            Err(error) => return Err(error.into()),
+        }
+        while capture.get_next_packet_size()?.unwrap_or(0) > 0 && !stop.load(Ordering::Acquire) {
+            let start = pending.len();
+            let info = capture.read_from_device_to_deque(&mut pending)?;
+            if info.flags.silent {
+                // Preserve any partial block left by the preceding packet.
+                pending.make_contiguous()[start..].fill(0);
+            }
+            while pending.len() >= SAMPLES * 4 {
+                let block = &pending.make_contiguous()[..SAMPLES * 4];
+                for (dest, bytes) in pcm.iter_mut().zip(block.as_chunks::<4>().0) {
+                    *dest = f32::from_le_bytes(*bytes);
+                }
+                pending.drain(..SAMPLES * 4);
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(permit) = net_tx.try_reserve() {
+                    let packet = AudioFramePacket {
+                        channels: 2, sample_rate_khz: 48, samples_per_channel: FRAMES as u16,
+                        seq: seq.fetch_add(1, Ordering::Relaxed),
+                        payload: encode_stereo_i16(&f32_to_i16_interleaved(&pcm)).into(),
+                    };
+                    permit.send(NetCommand::SendAudioPacket(packet));
+                }
+            }
+        }
+    }
+    client.stop_stream()?;
+    Ok(())
 }
 
 struct PeerAudioTrack {
@@ -195,6 +235,7 @@ type Tracks = Arc<Mutex<HashMap<PeerId, PeerAudioTrack>>>;
 
 pub struct SquadAudioMixer {
     tracks: Tracks,
+    degraded: Arc<AtomicBool>,
     worker: Worker,
 }
 
@@ -202,8 +243,18 @@ impl SquadAudioMixer {
     pub fn start() -> Result<Self> {
         let tracks = Tracks::default();
         let input = tracks.clone();
-        let worker = audio_worker("squad-mixer", move |stop| render(stop, input))?;
-        Ok(Self { tracks, worker })
+        let degraded = Arc::new(AtomicBool::new(false));
+        let status = degraded.clone();
+        let worker = audio_worker("squad-mixer", move |stop| {
+            retry_audio(stop, None, Some(&status), |started| {
+                render(stop, &input, started, &status)
+            })
+        })?;
+        Ok(Self { tracks, degraded, worker })
+    }
+
+    pub fn degraded(&self) -> bool {
+        self.degraded.load(Ordering::Acquire)
     }
 
     pub fn failed(&self) -> bool {
@@ -240,8 +291,12 @@ impl SquadAudioMixer {
     }
 }
 
-fn render(stop: &AtomicBool, tracks: Tracks) -> Result<()> {
-    let device = DeviceEnumerator::new()?.get_default_device(&Direction::Render)?;
+fn render(
+    stop: &AtomicBool, tracks: &Tracks, running_since: &mut Option<Instant>, degraded: &AtomicBool,
+) -> Result<()> {
+    let devices = DeviceEnumerator::new()?;
+    let device = devices.get_default_device(&Direction::Render)?;
+    let device_id = device.get_id()?;
     let mut client = device.get_iaudioclient()?;
     let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 200_000 };
     client.initialize_client(&format(), &Direction::Render, &mode)?;
@@ -252,10 +307,22 @@ fn render(stop: &AtomicBool, tracks: Tracks) -> Result<()> {
     let mut bytes = vec![0; initial * 8];
     output.write_to_device(initial, &bytes, None)?;
     client.start_stream()?;
+    *running_since = Some(Instant::now());
+    degraded.store(false, Ordering::Release);
+    let mut check_device_at = Instant::now() + Duration::from_secs(1);
+    let mut last_event = Instant::now();
     while !stop.load(Ordering::Acquire) {
+        // Switching the default can leave the previous endpoint running normally.
+        if Instant::now() >= check_device_at {
+            ensure!(
+                devices.get_default_device(&Direction::Render)?.get_id()? == device_id,
+                "default audio output changed"
+            );
+            check_device_at = Instant::now() + Duration::from_secs(1);
+        }
         match event.wait_for_event(100) {
-            Ok(()) => {}
-            Err(WasapiError::EventTimeout) => continue,
+            Ok(()) => last_event = Instant::now(),
+            Err(WasapiError::EventTimeout) if last_event.elapsed() < Duration::from_secs(2) => continue,
             Err(error) => return Err(error.into()),
         }
         let frames = client.get_available_space_in_frames()? as usize;
@@ -282,6 +349,29 @@ fn render(stop: &AtomicBool, tracks: Tracks) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_retries_preserve_the_failure_and_observe_stop() {
+        let stop = AtomicBool::new(false);
+        let mut attempts = 0;
+        let degraded = AtomicBool::new(false);
+        let result = retry_audio(&stop, Some(3), Some(&degraded), |_| {
+            assert_eq!(degraded.load(Ordering::Acquire), attempts >= 2);
+            attempts += 1;
+            // Skip the real backoff using the same wakeup as Worker::drop.
+            if attempts < 4 {
+                std::thread::current().unpark();
+            }
+            anyhow::bail!("device unavailable")
+        });
+        assert_eq!(attempts, 4);
+        assert_eq!(result.unwrap_err().to_string(), "device unavailable");
+        retry_audio(&stop, None, None, |_| {
+            stop.store(true, Ordering::Release);
+            anyhow::bail!("device disconnected during shutdown")
+        }).unwrap();
+        retry_audio(&stop, None, None, |_| panic!("reopened after stop")).unwrap();
+    }
 
     #[test]
     fn reorders_and_drops_duplicates() {

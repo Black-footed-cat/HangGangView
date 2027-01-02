@@ -44,6 +44,7 @@ pub struct Config {
     pub split_ratio: f32,
     pub spotlight_ratio: f32,
     pub minimal_hud: bool,
+    pub dock_auto_hide: bool,
     pub window_width: u32,
     pub window_height: u32,
     pub host_secret_key: Option<[u8; 32]>,
@@ -70,6 +71,7 @@ impl Default for Config {
             split_ratio: 0.5,
             spotlight_ratio: 0.74,
             minimal_hud: false,
+            dock_auto_hide: true,
             window_width: 1220,
             window_height: 740,
             host_secret_key: None,
@@ -234,6 +236,7 @@ mod tests {
     fn missing_view_fields_and_ratio_limits() {
         let mut cfg: Config = serde_json::from_str(r#"{"split_ratio":0,"spotlight_ratio":1}"#).unwrap();
         cfg.normalize_view();
+        assert!(cfg.dock_auto_hide);
         assert_eq!(cfg.video_fit, VideoFit::Contain);
         assert_eq!(cfg.view_layout, "auto");
         assert_eq!((cfg.split_ratio, cfg.spotlight_ratio), (0.35, 0.82));

@@ -73,9 +73,21 @@ function demo() {
   key("ArrowRight"); assert.deepEqual(ids(), ["minsu"]);
   key("Escape"); layout("trio");
   jump(2); jump(0); layout("trio");
-  key("M"); assert.equal(all(".tile.muted").length, 3);
+  assert.equal(all(".peer-pill [data-mute]").length, 3);
+  assert.equal(all(".tile-hud [data-mute]").length, 0);
+  $("[data-mute=jihun]").click();
+  const mutedIds = () => all(".tile.muted").map(el => el.dataset.peerId);
+  key("M");
+  assert.deepEqual(mutedIds(), ["jihun"]);
+  assert.equal($("#masterMutedPill").hidden, false);
+  assert.ok($("#dockMixer").classList.contains("master-muted"));
+  key("M");
+  assert.equal($("#masterMutedPill").hidden, true);
+  assert.deepEqual(mutedIds(), ["jihun"]);
   $("#dockMixer").click(); $("#muteAll").click();
-  assert.equal(all(".tile.muted").length, 0);
+  assert.equal($("#muteAll").getAttribute("aria-pressed"), "true");
+  $("#muteAll").click();
+  assert.deepEqual(mutedIds(), ["jihun"]);
   key("H"); assert.ok($("#appShell").classList.contains("minimal-hud"));
   scene("split"); layout("horizontal");
   drag(100, 0); ratio(35); drag(999, 0); ratio(65);
@@ -107,6 +119,10 @@ function demo() {
   $(".resume").click(); layout("single");
   $("[data-pause]").click();
   $("#resumeAll").click(); layout("trio");
+  scene("lobby");
+  assert.equal($(".squad-row .dot"), null);
+  assert.equal($(".squad-role").textContent, "방장");
+  assert.equal($(".squad-status").textContent, "방금 전");
   for (const chip of all(".demo-chip")) chip.click();
   close();
 }
@@ -116,7 +132,7 @@ async function native() {
   const patch = () => ({ mode: "room", peers: [
     { id: "a", name: "A", videoLive: true, volume: 62, ready: false },
     { id: "b", name: "B", videoLive: true, volume: 52, ready: true },
-  ], selectedWindowTitle: "Missing from top 20", isMaximized: true });
+  ], selectedWindowTitle: "Previously selected", isMaximized: true });
   const update = window.__hgv.update;
   update(patch());
   layout("horizontal");
@@ -143,7 +159,7 @@ async function native() {
   assert.equal(visible(), true);
   update({ notice: "" });
   assert.ok($("#appShell").classList.contains("maximized"));
-  assert.equal($(".source-name").textContent, "Missing from top 20");
+  assert.equal($(".source-name").textContent, "Previously selected");
   update({ selectedWindowId: 42, windows: [{ id: 42, title: "Fresh title" }] });
   assert.equal($(".source-name").textContent, "Fresh title");
   $("#dockMixer").click();
@@ -192,5 +208,162 @@ async function native() {
   close();
 }
 
+function controlsAndTelemetry() {
+  const { window, $, all, key, mouse, messages, close } = mount(true);
+  const { update, updateTelemetry, updateThumbs } = window.__hgv;
+  const peers = [
+    { id: "a", name: "A", videoLive: true, volume: 62, muted: true, ready: true },
+    { id: "b", name: "B", videoLive: true, volume: 52, muted: false, ready: true },
+  ];
+  update({ mode: "room", peers, live: true, isMaximized: true, activeReceivers: 2, bitrateMbps: "6.1" });
+  assert.equal($(".tb-bitrate").textContent, "1080p60 · 6.1M ×2 (12.2M)");
+  assert.match($(".tb-status.live").title, /12\.2 Mbps/);
+  key("M");
+  assert.deepEqual(messages.at(-1), { type: "toggleMasterMute" });
+  update({ masterMuted: true });
+  assert.equal($("#masterMutedPill").hidden, false);
+  assert.equal($("#masterMutedPill").textContent, "전체 음소거 · M");
+  $("#dockMixer").click();
+  assert.equal($("#muteAll").getAttribute("aria-pressed"), "true");
+  $("#muteAll").click();
+  update({ masterMuted: false });
+  assert.equal(messages.filter(m => m.type === "toggleMasterMute").length, 2);
+  assert.equal(messages.filter(m => m.type === "mute").length, 0);
+  assert.deepEqual(all(".tile.muted").map(el => el.dataset.peerId), ["a"]);
+  assert.equal($("#masterMutedPill").hidden, true);
+  $("#dockCloseMixer").click();
+
+  const stats = [
+    { id: "a", ready: true, path: "direct", rtt: 12, fps: 60, res: "1080p" },
+    { id: "b", ready: true, path: "relay", rtt: 78, fps: 0, recovering: true, staleMs: 2500 },
+  ];
+  const tile = $('[data-peer-id="b"]');
+  updateTelemetry({ activeReceivers: 3, bitrateMbps: "3.6", uploadMbps: "10.7", peers: stats });
+  assert.match($(".tb-bitrate").textContent, /3\.6M ×3 \(10\.7M\)/);
+  assert.equal($(".tile-hud .tile-stats").textContent, "직결 · 12ms · 60fps");
+  assert.ok($(".tile-hud .dot.mint"));
+  assert.equal(tile.querySelector(".tile-stats").textContent, "릴레이 · 78ms · 0fps");
+  assert.ok(tile.querySelector(".tile-hud .dot.amber"));
+  const badge = tile.querySelector(".tile-stale");
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, "영상 복구 중 · 2.5초");
+  assert.ok(badge.querySelector(".dot.amber.pulse"));
+  updateTelemetry({ activeReceivers: 1, peers: [{ ...stats[1], path: "", recovering: false, fps: 30 }] });
+  assert.equal($(".tb-bitrate").textContent, "1080p60 · 3.6M");
+  assert.equal(badge.hidden, true);
+  assert.equal(tile.querySelector(".tile-stats").textContent, "78ms · 30fps");
+  assert.equal(tile.querySelector(".tile-stats .dot").hidden, true);
+  assert.equal($(".tile-hud [data-mute]"), null);
+
+  mouse("#titlebar", "mousedown", { clientX: 800 });
+  mouse("#titlebar", "mousemove", { clientX: 805 });
+  assert.deepEqual(messages.at(-1), { type: "dragWindow", anchorRatio: 0.8 });
+
+  const monitor = { id: 42, title: "모니터 1 · 주 화면 (2560×1440)", isMonitor: true, exe: "전체 모니터" };
+  const windows = Array.from({ length: 30 }, (_, i) => ({ id: i + 42, title: "Game " + i }));
+  update({ windows: [monitor, ...windows] });
+  $("#dockSource").click();
+  assert.equal(all(".source-card").length, 31);
+  assert.equal($(".source-title").textContent, monitor.title);
+  assert.equal($(".source-tag").textContent, "모니터");
+  assert.match($(".monitor-warning").textContent, /바탕화면 노출 주의/);
+  updateThumbs({ m42: "data:image/png;base64,AA==" });
+  assert.equal($(".win-thumb").hidden, false);
+  assert.equal(all(".win-thumb")[1].hidden, true);
+  $(".source-card").click();
+  assert.deepEqual(messages.at(-1), { type: "selectWindow", hwnd: 42, isMonitor: true });
+  update({ selectedWindowId: 42, selectedIsMonitor: true });
+  assert.equal($(".source-name").textContent, monitor.title);
+  assert.equal($("#dockAudio").disabled, true);
+  $("#dockSource").click();
+  const hiddenThumbs = () => all(".win-thumb").every(img => img.hidden && !img.hasAttribute("src"));
+  assert.ok(hiddenThumbs());
+  assert.equal($(".monitor-warning").textContent, "모니터 공유 중 · 개인정보 보호를 위해 썸네일 숨김");
+  updateThumbs({ m42: "data:image/png;base64,AA==", 42: "data:image/png;base64,AQ==" });
+  assert.ok(hiddenThumbs());
+  update({ live: false });
+  assert.equal(all(".win-thumb:not([hidden])").length, 2);
+  update({ live: true });
+  assert.ok(hiddenThumbs());
+  all(".source-card")[1].click();
+  assert.deepEqual(messages.at(-1), { type: "selectWindow", hwnd: 42 });
+  update({ selectedIsMonitor: false });
+  assert.equal($("#dockAudio").disabled, false);
+  assert.equal($(".source-name").textContent, "Game 0");
+  $("#dockSource").click();
+  assert.equal(all(".win-thumb:not([hidden])").length, 2);
+  assert.match($(".monitor-warning").textContent, /바탕화면 노출 주의/);
+  close();
+}
+
+function timedControls() {
+  const { window, $, key, mouse, messages, close } = mount(true);
+  const { update } = window.__hgv;
+  // Advance the two user-facing deadlines without real sleeps or timing races in CI.
+  const timers = new Map();
+  const schedule = window.setTimeout.bind(window);
+  const cancel = window.clearTimeout.bind(window);
+  window.setTimeout = (fn, ms, ...args) => {
+    if (ms !== 2800 && ms !== 3000) return schedule(fn, ms, ...args);
+    timers.set(ms, fn);
+    return -ms;
+  };
+  window.clearTimeout = id => id < 0 ? timers.delete(-id) : cancel(id);
+  const fire = ms => {
+    const fn = timers.get(ms);
+    assert.ok(fn, "expected timer for " + ms);
+    timers.delete(ms);
+    fn();
+  };
+  const hidden = () => $("#appShell").classList.contains("dock-autohidden");
+  update({ mode: "room", peers: [] });
+  assert.ok(!timers.has(2800));
+  update({ peers: [{ id: "a", videoLive: true, ready: true, name: "A", volume: 50 }] });
+  fire(2800); assert.ok(hidden());
+  update({ notice: "방장 변경" }); assert.ok(hidden());
+  for (const target of ["[data-mute]", "[data-pause]", "[data-focus]", "#titlebar"]) {
+    mouse(target, "pointerdown");
+    assert.ok(hidden(), target);
+  }
+  update({ peers: ["a", "b"].map(id => ({ id, name: id, videoLive: true, ready: true, volume: 50 })) });
+  mouse(".split-gutter", "pointerdown");
+  assert.ok(hidden());
+  mouse(".split-gutter", "pointerup");
+  mouse("#workspace", "pointermove", { clientY: 50 }); assert.ok(hidden());
+  mouse("#workspace", "pointermove", { clientY: window.innerHeight - 84 }); assert.ok(!hidden());
+  fire(2800); key("m"); assert.ok(!hidden());
+  mouse("#dockAnchor", "pointerenter"); assert.ok(!timers.has(2800));
+  mouse("#dockAnchor", "pointerleave"); assert.ok(timers.has(2800));
+  $("#dockView").click();
+  assert.ok(!timers.has(2800));
+  const pref = $('[data-pref="dockAutoHide"]');
+  assert.equal(pref.getAttribute("aria-checked"), "true");
+  pref.click();
+  assert.deepEqual(messages.at(-1), { type: "setViewPrefs", dockAutoHide: false });
+  assert.equal(pref.getAttribute("aria-checked"), "false");
+  $("#dockView").click(); assert.ok(!timers.has(2800));
+  update({ dockAutoHide: true }); fire(2800); assert.ok(hidden());
+  update({ pipMode: true }); assert.ok(!hidden()); assert.ok(!timers.has(2800));
+  update({ pipMode: false }); $("#dockMixer").click(); assert.ok(!timers.has(2800));
+  $("#dockCloseMixer").click(); fire(2800);
+  update({ dockAutoHide: false }); assert.ok(!hidden());
+  const exit = () => $(".win-btn.close").click();
+  const exits = () => messages.filter(m => m.type === "close").length;
+  update({ live: true });
+  exit(); assert.equal(exits(), 0);
+  assert.equal($("#noticeText").textContent, "화면 공유 중입니다 · 3초 내 다시 누르면 종료됩니다");
+  update({ notice: "새 방장" });
+  assert.match($("#noticeText").textContent, /공유 중입니다/);
+  fire(3000); assert.equal($("#noticeText").textContent, "새 방장");
+  exit(); assert.equal(exits(), 0);
+  exit(); assert.equal(exits(), 1);
+  exit(); update({ live: false });
+  assert.ok(!timers.has(3000));
+  exit(); assert.equal(exits(), 2);
+  close();
+}
+
 demo();
+controlsAndTelemetry();
+timedControls();
 native().then(() => console.log("Viewer scenarios and native IPC checks passed"));

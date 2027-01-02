@@ -17,6 +17,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Test viewer and WebView IPC
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'hgv-viewer'
+          npm install --prefix $prefix --no-audit --no-fund --ignore-scripts jsdom@27.4.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:NODE_PATH = Join-Path $prefix 'node_modules'
+          node crates/hanggang-app/tests/viewer.cjs
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:

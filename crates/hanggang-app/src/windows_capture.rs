@@ -21,10 +21,11 @@ use windows::{
             Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
             Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice},
             Gdi::{
-                CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-                GetDIBits, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
+                CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+                EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject,
+                SetBrushOrgEx, SetStretchBltMode, StretchBlt,
                 BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HBITMAP,
-                HDC, SRCCOPY,
+                HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, SRCCOPY,
             },
         },
         System::{
@@ -43,7 +44,9 @@ use windows::{
 
 #[derive(Clone)]
 pub struct CaptureTarget {
+    /// HMONITOR for a whole display, HWND for an application window.
     pub hwnd: isize,
+    pub is_monitor: bool,
     pub pid: u32,
     pub title: String,
     pub exe_name: String,
@@ -74,6 +77,56 @@ pub fn is_auto_share_game_exe(exe_name: &str) -> bool {
         | "r5apex" | "tslgame" | "eldenring" | "overwatch" | "helldivers2" | "cod"
         | "bf2042" | "bf6" | "arena_breakout_infinite"
     )
+}
+
+pub fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {
+    let mut info = MONITORINFOEXW {
+        monitorInfo: MONITORINFO {
+            cbSize: size_of::<MONITORINFOEXW>() as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // GetMonitorInfoW writes the extended structure when cbSize includes szDevice.
+    let ptr = std::ptr::from_mut(&mut info).cast::<MONITORINFO>();
+    unsafe { GetMonitorInfoW(monitor, ptr) }.as_bool().then_some(info)
+}
+
+fn enumerate_monitors() -> Vec<CaptureTarget> {
+    unsafe extern "system" fn visit(
+        monitor: HMONITOR, _: HDC, _: *mut RECT, param: LPARAM,
+    ) -> BOOL {
+        if let Some(info) = monitor_info(monitor) {
+            // EnumDisplayMonitors calls synchronously, as does EnumWindows below.
+            let targets = &mut *(param.0 as *mut Vec<CaptureTarget>);
+            let rect = info.monitorInfo.rcMonitor;
+            let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+            if width > 0 && height > 0 {
+                let primary = if info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 {
+                    " · 주 화면"
+                } else {
+                    ""
+                };
+                let number = targets.len() + 1;
+                targets.push(CaptureTarget {
+                    hwnd: monitor.0 as isize,
+                    is_monitor: true,
+                    pid: 0,
+                    title: format!("모니터 {number}{primary} ({width}×{height})"),
+                    exe_name: "전체 모니터".into(),
+                    is_game_priority: false,
+                });
+            }
+        }
+        BOOL(1)
+    }
+    let mut targets = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(), None, Some(visit), LPARAM(std::ptr::from_mut(&mut targets) as isize),
+        );
+    }
+    targets
 }
 
 pub fn enumerate_windows(exclude_hwnd: isize) -> Vec<CaptureTarget> {
@@ -118,7 +171,7 @@ pub fn enumerate_windows(exclude_hwnd: isize) -> Vec<CaptureTarget> {
             "helldivers2", "deltaforce", "destiny2", "arena_breakout", "gta5",
         ].iter().any(|name| lower.starts_with(*name));
         search.targets.push(CaptureTarget {
-            hwnd: hwnd.0 as isize, pid, title, exe_name, is_game_priority,
+            hwnd: hwnd.0 as isize, is_monitor: false, pid, title, exe_name, is_game_priority,
         });
         BOOL(1)
     }
@@ -128,10 +181,15 @@ pub fn enumerate_windows(exclude_hwnd: isize) -> Vec<CaptureTarget> {
         let _ = EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize));
     }
     search.targets.sort_by_cached_key(|t| (!t.is_game_priority, t.title.to_lowercase()));
-    search.targets
+    let mut targets = enumerate_monitors();
+    targets.extend(search.targets);
+    targets
 }
 
 pub fn valid_target(target: &CaptureTarget) -> bool {
+    if target.is_monitor {
+        return monitor_info(HMONITOR(target.hwnd as _)).is_some();
+    }
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(HWND(target.hwnd as _), Some(&mut pid)) };
     pid != 0 && pid == target.pid
@@ -164,13 +222,22 @@ impl Drop for ThumbnailDc {
     }
 }
 
-/// Scale in GDI so even an 8K window needs only a thumbnail-sized readback.
+pub fn capture_monitor_thumbnail(handle: isize) -> Option<String> {
+    let rect = monitor_info(HMONITOR(handle as _))?.monitorInfo.rcMonitor;
+    capture_thumbnail(HWND::default(), rect)
+}
+
 pub fn capture_window_thumbnail(hwnd_raw: isize) -> Option<String> {
-    const TW: usize = 240;
-    const TH: usize = 135;
     let hwnd = HWND(hwnd_raw as _);
     let mut rect = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rect).ok()? };
+    capture_thumbnail(hwnd, rect)
+}
+
+/// Scale in GDI so even an 8K display needs only a thumbnail-sized readback.
+fn capture_thumbnail(hwnd: HWND, rect: RECT) -> Option<String> {
+    const TW: usize = 240;
+    const TH: usize = 135;
     let sw = rect.right.checked_sub(rect.left)?;
     let sh = rect.bottom.checked_sub(rect.top)?;
     if sw < 16 || sh < 16 {
@@ -201,7 +268,7 @@ pub fn capture_window_thumbnail(hwnd_raw: isize) -> Option<String> {
             return None;
         }
         let copied = StretchBlt(
-            mem_dc, 0, 0, TW as i32, TH as i32, src_dc, 0, 0, sw, sh, SRCCOPY,
+            mem_dc, 0, 0, TW as i32, TH as i32, src_dc, rect.left, rect.top, sw, sh, SRCCOPY,
         );
         // GetDIBits requires an unselected bitmap, even when using the same DC.
         if SelectObject(mem_dc, old_obj).is_invalid() || !copied.as_bool() {
@@ -272,13 +339,21 @@ pub struct WgcCapturer {
 }
 
 impl WgcCapturer {
-    pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, hwnd: isize) -> Result<Self> {
+    pub fn new(
+        device: &ID3D11Device, context: &ID3D11DeviceContext, handle: isize, is_monitor: bool,
+    ) -> Result<Self> {
         let dxgi: IDXGIDevice = device.cast()?;
         let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(HWND(hwnd as _))? };
+        let item: GraphicsCaptureItem = unsafe {
+            if is_monitor {
+                interop.CreateForMonitor(HMONITOR(handle as _))?
+            } else {
+                interop.CreateForWindow(HWND(handle as _))?
+            }
+        };
         let size = item.Size()?;
-        ensure!(size.Width > 0 && size.Height > 0, "창 크기를 확인하세요");
+        ensure!(size.Width > 0 && size.Height > 0, "공유 대상의 크기를 확인하세요");
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, FORMAT, 2, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(true);

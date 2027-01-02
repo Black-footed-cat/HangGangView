@@ -12,9 +12,10 @@ use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
     mem::size_of,
+    path::PathBuf,
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -32,13 +33,14 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use windows::Win32::{
-    Foundation::{GlobalFree, BOOL, HANDLE, HWND, RECT},
+    Foundation::{GlobalFree, BOOL, HANDLE, HWND, POINT, RECT},
     Graphics::{
         Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
         Dwm::{
             DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
             DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
         },
+        Gdi::ClientToScreen,
     },
     System::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
@@ -48,7 +50,7 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F10, VK_F9},
         WindowsAndMessaging::{
-            GetWindowRect, MessageBoxW, SetWindowPos, MB_ICONERROR, MB_OK, SWP_NOACTIVATE,
+            GetClientRect, MessageBoxW, SetWindowPos, MB_ICONERROR, MB_OK, SWP_NOACTIVATE,
             SWP_NOOWNERZORDER, SWP_NOZORDER,
         },
     },
@@ -64,19 +66,22 @@ use winit::{
 use wry::{
     dpi::{PhysicalPosition as WryPos, PhysicalSize as WrySize},
     http::Response,
-    Rect as WryRect, WebView, WebViewBuilder,
+    Rect as WryRect, WebContext, WebView, WebViewBuilder,
 };
 
 use audio_io::{GameAudioCapturer, SquadAudioMixer};
-use config::{now_unix, Config, SavedSquad};
+use config::{now_unix, Config, SavedSquad, VideoFit};
 use renderer::D3dRenderer;
-use video_codec::{fallback_preset, DecodedFrame, MediaFoundation, VideoDecoder, VideoEncoder};
+use video_codec::{
+    fallback_preset, scaled_bitrate_kbps, DecodedFrame, MediaFoundation, VideoDecoder, VideoEncoder,
+};
 use windows_capture::{
     capture_window_thumbnail, enumerate_windows, is_auto_share_game_exe, valid_target,
-    CaptureTarget, WgcCapturer,
+    AcquireOutcome, CaptureTarget, WgcCapturer,
 };
 use worker::Worker;
 
+const HIDE_PAUSE_GRACE: Duration = Duration::from_secs(2);
 const KEYFRAME_RETRY: Duration = Duration::from_millis(750);
 const HOTKEY_INTERVAL: Duration = Duration::from_millis(25);
 const LOBBY_INTERVAL: Duration = Duration::from_millis(250);
@@ -143,7 +148,14 @@ fn copy_to_clipboard(hwnd: isize, text: &str) -> bool {
     }
 }
 
+#[derive(Default)]
+struct PreviewSignals {
+    visible: AtomicBool,
+    wake_queued: AtomicBool,
+}
+
 struct CaptureWorker {
+    active_receivers: Arc<AtomicUsize>,
     worker: Worker,
     reduce_quality: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
@@ -162,8 +174,8 @@ impl CaptureWorker {
         target: CaptureTarget,
         preset: StreamPreset,
         tx: mpsc::Sender<NetCommand>,
-        preview_visible: Arc<AtomicBool>,
-        preview_wake_queued: Arc<AtomicBool>,
+        preview_signals: Arc<PreviewSignals>,
+        active_receivers: Arc<AtomicUsize>,
         proxy: EventLoopProxy<AppWake>,
     ) -> Result<Self> {
         let keyframe = Arc::new(AtomicBool::new(true));
@@ -176,8 +188,8 @@ impl CaptureWorker {
         let pump = CapturePump {
             reduce_quality: reduce_quality.clone(),
             preview_seq: preview_seq.clone(),
-            preview_visible,
-            preview_wake_queued,
+            preview_signals,
+            active_receivers: active_receivers.clone(),
             proxy,
             preset_tx,
             keyframe: keyframe.clone(),
@@ -193,6 +205,7 @@ impl CaptureWorker {
         let worker = Worker::video("wgc-h264", move |stop| pump.run(stop))?;
         Ok(Self {
             worker,
+            active_receivers,
             reduce_quality,
             keyframe,
             encoding,
@@ -227,10 +240,10 @@ impl CaptureWorker {
 }
 
 struct CapturePump {
+    active_receivers: Arc<AtomicUsize>,
     reduce_quality: Arc<AtomicBool>,
     preview_seq: Arc<AtomicU64>,
-    preview_visible: Arc<AtomicBool>,
-    preview_wake_queued: Arc<AtomicBool>,
+    preview_signals: Arc<PreviewSignals>,
     proxy: EventLoopProxy<AppWake>,
     preset_tx: std::sync::mpsc::Sender<StreamPreset>,
     keyframe: Arc<AtomicBool>,
@@ -275,6 +288,7 @@ impl CapturePump {
         let mut keyframe_at = start;
         let mut can_reduce_at = start;
         let mut last = None;
+        let mut pending_fresh = false;
         while !stop.load(Ordering::Acquire) {
             let now = Instant::now();
             let result = if now < deadline {
@@ -302,18 +316,35 @@ impl CapturePump {
                     encoder.request_keyframe();
                     keyframe_at = now + Duration::from_millis(250);
                 }
-                let frame = capture.try_acquire_frame();
-                if let Some(err) = capture.error.take() {
-                    return Err(err);
+                match capture.acquire()? {
+                    AcquireOutcome::Frame(frame) => {
+                        // An IDR drained while the pool was empty may have cleared force.
+                        if last.is_none() {
+                            encoder.request_keyframe();
+                        }
+                        last = Some(frame);
+                        pending_fresh = true;
+                    }
+                    AcquireOutcome::Empty => {}
+                    AcquireOutcome::Resized => {
+                        last = None;
+                        pending_fresh = false;
+                        encoder.request_keyframe();
+                        if let Ok(mut preview) = self.preview.lock() {
+                            *preview = None;
+                            self.preview_seq.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                    AcquireOutcome::Closed => bail!("공유하던 창이 닫혔습니다"),
                 }
-                let fresh = frame.is_some();
-                if fresh {
-                    last = frame;
-                }
-                let input = last.as_ref().filter(|_| fresh || encoder.needs_keyframe());
+                let input = last.as_ref().filter(|_| pending_fresh || encoder.needs_keyframe());
                 self.encoding
                     .store(input.is_some() || encoder.output_pending(), Ordering::Relaxed);
                 if let Some(frame) = input {
+                    let target_kbps = scaled_bitrate_kbps(
+                        preset, self.active_receivers.load(Ordering::Relaxed),
+                    );
+                    encoder.set_target_bitrate_kbps(target_kbps);
                     let stamp = start.elapsed().as_micros() as u64;
                     let res = encoder.encode(&frame.texture, frame.width, frame.height, stamp);
                     if let Some(tex) = encoder.take_preview() {
@@ -321,14 +352,19 @@ impl CapturePump {
                             *guard = Some(tex);
                             drop(guard);
                             self.preview_seq.fetch_add(1, Ordering::Release);
-                            if self.preview_visible.load(Ordering::Acquire)
-                                && !self.preview_wake_queued.swap(true, Ordering::AcqRel)
+                            if self.preview_signals.visible.load(Ordering::Acquire)
+                                && !self.preview_signals.wake_queued.swap(true, Ordering::AcqRel)
                             {
                                 let _ = self.proxy.send_event(AppWake::PreviewFrame);
                             }
                         }
                     }
-                    res
+                    res.map(|(accepted, packet)| {
+                        if accepted {
+                            pending_fresh = false;
+                        }
+                        packet
+                    })
                 } else {
                     encoder.poll()
                 }
@@ -433,12 +469,17 @@ impl DecodeWorker {
     }
 }
 
+// Keep the subscription state for the whole connection, even while the
+// sender has stopped sharing and there is no negotiated video preset.
 struct Feed {
+    remote_paused: bool,
+    hide_pause_at: Option<Instant>,
     decoder: Option<DecodeWorker>,
     awaiting_keyframe: bool,
     cpu: bool,
     frame: Option<DecodedFrame>,
-    preset: StreamPreset,
+    rendered: bool,
+    preset: Option<StreamPreset>,
     last_kf_request: Option<Instant>,
     last_packet: Option<Instant>,
     delivered: VecDeque<Instant>,
@@ -446,18 +487,44 @@ struct Feed {
 }
 
 impl Feed {
-    fn new(preset: StreamPreset) -> Self {
+    fn new(preset: Option<StreamPreset>) -> Self {
         Self {
+            remote_paused: false,
+            hide_pause_at: None,
             decoder: None,
             awaiting_keyframe: true,
             cpu: false,
             frame: None,
+            rendered: false,
             preset,
             last_kf_request: None,
             last_packet: None,
             delivered: VecDeque::new(),
             updated: false,
         }
+    }
+
+    fn update_subscription(
+        &mut self, now: Instant, immediate_pause: bool, live: bool, visible: bool,
+    ) -> Option<bool> {
+        let hidden = live && !visible;
+        if hidden && !immediate_pause && !self.remote_paused {
+            let deadline = *self.hide_pause_at.get_or_insert(now + HIDE_PAUSE_GRACE);
+            if now < deadline {
+                return None;
+            }
+        }
+        let pause = immediate_pause || hidden;
+        self.hide_pause_at = None;
+        if pause == self.remote_paused {
+            return None;
+        }
+        self.remote_paused = pause;
+        if pause {
+            self.reset();
+        }
+        self.last_kf_request = None;
+        Some(pause)
     }
 
     fn accept(&mut self, frame: Option<DecodedFrame>) {
@@ -496,21 +563,24 @@ impl Feed {
     fn reset(&mut self) {
         self.begin_recovery();
         self.frame = None;
+        self.rendered = false;
         self.last_packet = None;
         self.delivered.clear();
         self.updated = false;
     }
 
     fn request_due(&self, now: Instant) -> bool {
-        (self.awaiting_keyframe || self.frame.is_none())
+        !self.remote_paused && self.preset.is_some()
+            && (self.awaiting_keyframe || self.frame.is_none())
             && self
                 .last_kf_request
                 .is_none_or(|last| now.duration_since(last) >= KEYFRAME_RETRY)
     }
 
     fn receive(&mut self, renderer: &D3dRenderer, packet: VideoFramePacket) -> Result<()> {
-        if self.preset.width() != u32::from(packet.width)
-            || self.preset.height() != u32::from(packet.height)
+        let Some(preset) = self.preset else { return Ok(()) };
+        if preset.width() != u32::from(packet.width)
+            || preset.height() != u32::from(packet.height)
         {
             return Ok(());
         }
@@ -518,7 +588,7 @@ impl Feed {
         let decoder = match self.decoder {
             Some(ref mut decoder) => decoder,
             None if !packet.is_keyframe() => return Ok(()),
-            None => self.decoder.insert(DecodeWorker::start(renderer, self.preset, self.cpu)?),
+            None => self.decoder.insert(DecodeWorker::start(renderer, preset, self.cpu)?),
         };
         if decoder.overflowed && !packet.is_keyframe() {
             return Ok(());
@@ -577,6 +647,8 @@ enum WebAction {
     ToggleAudio,
     ToggleSelfPreview,
     TogglePip { enabled: bool },
+    #[serde(rename_all = "camelCase")]
+    SetPipPeer { peer_id: Option<String> },
     SetPipOpacity { opacity: u8 },
     RefreshWindows,
     CancelPendingShare,
@@ -592,7 +664,15 @@ enum WebAction {
     #[serde(rename_all = "camelCase")]
     Gain { peer_id: String, gain: f32 },
     #[serde(rename_all = "camelCase")]
-    Ping { peer_id: String, nx: f32, ny: f32 },
+    SetViewPrefs {
+        view_layout: Option<String>,
+        split_direction: Option<String>,
+        video_fit: Option<VideoFit>,
+        include_self_in_grid: Option<bool>,
+        split_ratio: Option<f32>,
+        spotlight_ratio: Option<f32>,
+        minimal_hud: Option<bool>,
+    },
     #[serde(rename_all = "camelCase")]
     TileRects {
         #[serde(default)]
@@ -633,7 +713,15 @@ struct UiStatePatch {
     focused_peer_id: Option<String>,
     pip_mode: bool,
     pip_opacity: u8,
+    view_layout: String,
+    split_direction: String,
+    video_fit: VideoFit,
+    include_self_in_grid: bool,
+    split_ratio: f32,
+    spotlight_ratio: f32,
+    minimal_hud: bool,
     selected_window_id: isize,
+    selected_window_title: String,
     saved_squads: Vec<UiSavedSquad>,
     windows: Vec<UiWindow>,
     peers: Vec<UiPeer>,
@@ -686,15 +774,6 @@ struct UiPeer {
     muted: bool,
     paused: bool,
     video_live: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UiPingEvent {
-    peer_id: String,
-    nx: f32,
-    ny: f32,
-    author: String,
 }
 
 fn new_squad_id(saved: &[SavedSquad]) -> String {
@@ -783,15 +862,42 @@ fn configure_dwm_window(hwnd: isize, rounded: bool) {
     }
 }
 
-fn hwnd_rect(hwnd: isize) -> Option<RECT> {
+fn client_bounds(hwnd: isize) -> Option<RECT> {
+    let hwnd = HWND(hwnd as _);
     let mut rect = RECT::default();
-    unsafe { GetWindowRect(HWND(hwnd as _), &mut rect).ok()? };
+    let mut origin = POINT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut rect).ok()?;
+        if !ClientToScreen(hwnd, &mut origin).as_bool() {
+            return None;
+        }
+    }
+    rect.left += origin.x;
+    rect.right += origin.x;
+    rect.top += origin.y;
+    rect.bottom += origin.y;
     Some(rect)
 }
 
+fn webview_data_dir() -> PathBuf {
+    for variable in ["LOCALAPPDATA", "APPDATA"] {
+        if let Some(base) = std::env::var_os(variable).filter(|path| !path.is_empty()) {
+            let path = PathBuf::from(base).join("HangGangView").join("WebView2");
+            if std::fs::create_dir_all(&path).is_ok() {
+                return path;
+            }
+        }
+    }
+    let path = std::env::temp_dir().join("HangGangView-WebView2");
+    if let Err(error) = std::fs::create_dir_all(&path) {
+        tracing::warn!(%error, ?path, "WebView2 data directory unavailable");
+    }
+    path
+}
+
 fn sync_hwnd_rect(src: isize, dst: isize) -> Option<(u32, u32)> {
-    let src_rect = hwnd_rect(src)?;
-    let dst_rect = hwnd_rect(dst)?;
+    let src_rect = client_bounds(src)?;
+    let dst_rect = client_bounds(dst)?;
     let width = src_rect.right - src_rect.left;
     let height = src_rect.bottom - src_rect.top;
     if width <= 0 || height <= 0 {
@@ -817,6 +923,7 @@ fn sync_hwnd_rect(src: isize, dst: isize) -> Option<(u32, u32)> {
 struct Desktop {
     // Fields drop in order. Release each surface before its HWND and the overlay before its owner.
     webview: WebView,
+    _web_context: WebContext,
     ui_window: Window,
     renderer: Option<D3dRenderer>,
     video_window: Window,
@@ -826,7 +933,7 @@ struct Desktop {
     show_deadline: Instant,
     was_maximized: bool,
     is_maximized: bool,
-    normal_bounds: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
+    normal_bounds: Option<(PhysicalPosition<i32>, LogicalSize<u32>)>,
 }
 
 impl Desktop {
@@ -848,7 +955,8 @@ impl Desktop {
         configure_dwm_window(video_hwnd, !is_maximized);
         let phys = video_window.inner_size();
         let mut renderer = D3dRenderer::new(video_hwnd, phys.width, phys.height)?;
-        if let Err(error) = renderer.render_video_tiles(&[], video_window.scale_factor() as f32) {
+        let scale = video_window.scale_factor() as f32;
+        if let Err(error) = renderer.render_video_tiles(&[], scale, config.video_fit) {
             tracing::warn!(%error, "initial video clear failed");
         }
 
@@ -862,7 +970,8 @@ impl Desktop {
         configure_dwm_window(ui_hwnd, !is_maximized);
         let _ = sync_hwnd_rect(video_hwnd, ui_hwnd);
 
-        let webview = WebViewBuilder::new()
+        let mut web_context = WebContext::new(Some(webview_data_dir()));
+        let webview = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_transparent(true)
             .with_custom_protocol("hgv".into(), |_id, req| serve_asset(req.uri().path()))
             .with_navigation_handler(|url| is_app_document(&url))
@@ -875,10 +984,13 @@ impl Desktop {
             .build(&ui_window)
             .inspect_err(|error| {
                 tracing::error!(%error, "WebView2 initialization failed");
+                let message = windows::core::HSTRING::from(format!(
+                    "화면을 열 수 없습니다. Microsoft Edge WebView2 Runtime을 설치하거나 복구한 뒤 다시 실행하세요.\n\n{error}"
+                ));
                 unsafe {
                     let _ = MessageBoxW(
                         HWND(video_hwnd as _),
-                        windows::core::w!("화면을 열 수 없습니다. Microsoft Edge WebView2 Runtime을 설치하거나 복구한 뒤 다시 실행하세요."),
+                        &message,
                         windows::core::w!("HangGangView"),
                         MB_OK | MB_ICONERROR,
                     );
@@ -887,6 +999,7 @@ impl Desktop {
 
         Ok(Self {
             webview,
+            _web_context: web_context,
             ui_window,
             renderer: Some(renderer),
             video_window,
@@ -919,7 +1032,13 @@ impl Desktop {
     }
 
     fn sync_video_to_ui(&self) {
-        let _ = sync_hwnd_rect(self.ui_hwnd, self.video_hwnd);
+        // A maximized owner can have negative non-client insets. Never move
+        // it in response to its overlay catching up during maximize or DPI changes.
+        if self.video_window.is_maximized() {
+            self.sync_ui_to_video();
+        } else {
+            let _ = sync_hwnd_rect(self.ui_hwnd, self.video_hwnd);
+        }
     }
 
     fn resize_video(&mut self, size: PhysicalSize<u32>, config: &mut Config, pip: bool) -> Result<()> {
@@ -950,13 +1069,18 @@ impl Desktop {
         }
     }
 
+    fn request_layout(&self) {
+        self.eval_js("window.__hgv?.requestLayout?.()");
+    }
+
     fn set_pip(&mut self, enabled: bool) {
         if enabled {
             self.was_maximized = self.video_window.is_maximized();
             // Read the restored bounds so leaving PIP preserves the normal window size too.
             self.video_window.set_maximized(false);
+            let scale = self.video_window.scale_factor();
             self.normal_bounds = self.video_window.outer_position().ok()
-                .map(|pos| (pos, self.video_window.inner_size()));
+                .map(|pos| (pos, self.video_window.inner_size().to_logical(scale)));
             let min = Some(LogicalSize::new(320, 180));
             self.video_window.set_min_inner_size(min);
             self.ui_window.set_min_inner_size(min);
@@ -970,14 +1094,15 @@ impl Desktop {
             self.video_window.set_min_inner_size(min);
             self.ui_window.set_min_inner_size(min);
             if let Some((pos, size)) = self.normal_bounds.take() {
-                let _ = self.video_window.request_inner_size(size);
                 self.video_window.set_outer_position(pos);
+                let _ = self.video_window.request_inner_size(size);
             }
             if std::mem::take(&mut self.was_maximized) {
                 self.video_window.set_maximized(true);
             }
         }
         self.sync_ui_to_video();
+        self.request_layout();
     }
 }
 
@@ -1066,6 +1191,45 @@ fn f9_pressed(state: i16, hotkey_down: &mut bool) -> bool {
     pressed
 }
 
+fn eligible_remote(peer: &RemotePeer) -> bool {
+    peer.video_live && !peer.video_paused_by_me
+}
+
+fn focused_remote(room: &ActiveRoom) -> Option<&PeerId> {
+    let LayoutMode::Focused(id) = &room.layout else { return None };
+    if id.0 == "__self__" {
+        return None;
+    }
+    room.peers.iter().find(|p| &p.id == id && eligible_remote(p)).map(|p| &p.id)
+}
+
+fn visible_in_room(
+    room: &ActiveRoom,
+    peer_id: &PeerId,
+    pip_mode: bool,
+    pip_peer_id: Option<&PeerId>,
+    spotlight: bool,
+    self_available: bool,
+) -> bool {
+    let eligible = |id: &PeerId| room.peers.iter().any(|p| &p.id == id && eligible_remote(p));
+    if !eligible(peer_id) {
+        return false;
+    }
+    if pip_mode {
+        let active = pip_peer_id.filter(|id| eligible(id))
+            .or_else(|| focused_remote(room))
+            .or_else(|| room.peers.iter().find(|p| eligible_remote(p)).map(|p| &p.id));
+        return active == Some(peer_id);
+    }
+    if spotlight {
+        return true;
+    }
+    if matches!(&room.layout, LayoutMode::Focused(id) if id.0 == "__self__") {
+        return !self_available;
+    }
+    focused_remote(room).is_none_or(|id| id == peer_id)
+}
+
 struct App {
     config: Config,
     saved: Config,
@@ -1078,6 +1242,7 @@ struct App {
     audio_failed: bool,
     copied: bool,
     pip_mode: bool,
+    pip_peer_id: Option<PeerId>,
     windows: Vec<CaptureTarget>,
     thumbs: HashMap<isize, String>,
     thumb_generation: Arc<AtomicU64>,
@@ -1086,15 +1251,16 @@ struct App {
     selected: Option<CaptureTarget>,
     tile_rects: Vec<DomTileRect>,
     tile_viewport: (u32, u32),
+    pending_tile_layout: Option<((u32, u32), Vec<DomTileRect>)>,
     tx: mpsc::Sender<NetCommand>,
     inbox: NetworkInbox,
     proxy: EventLoopProxy<AppWake>,
-    preview_visible: Arc<AtomicBool>,
-    preview_wake_queued: Arc<AtomicBool>,
+    preview_signals: Arc<PreviewSignals>,
     controls: VecDeque<NetCommand>,
     receivers: usize,
     capture: Option<CaptureWorker>,
     audio: Option<GameAudioCapturer>,
+    audio_seq: Arc<AtomicU32>,
     mixer: Option<SquadAudioMixer>,
     feeds: HashMap<PeerId, Feed>,
     peer_prefs: HashMap<PeerId, PeerPrefs>,
@@ -1131,6 +1297,7 @@ impl App {
             audio_failed: false,
             copied: false,
             pip_mode: false,
+            pip_peer_id: None,
             windows: Vec::new(),
             thumbs: HashMap::new(),
             thumb_generation: Arc::new(AtomicU64::new(0)),
@@ -1139,15 +1306,16 @@ impl App {
             selected: None,
             tile_rects: Vec::new(),
             tile_viewport: (0, 0),
+            pending_tile_layout: None,
             tx,
             inbox,
             proxy,
-            preview_visible: Arc::new(AtomicBool::new(false)),
-            preview_wake_queued: Arc::new(AtomicBool::new(false)),
+            preview_signals: Arc::default(),
             controls: VecDeque::new(),
             receivers: 0,
             capture: None,
             audio: None,
+            audio_seq: Arc::default(),
             mixer: None,
             feeds: HashMap::new(),
             peer_prefs: HashMap::new(),
@@ -1229,7 +1397,7 @@ impl App {
     fn metadata(&mut self) {
         let preset = self.active_preset();
         self.control(NetCommand::UpdateLocalStreamMeta {
-            video_live: self.live,
+            video_live: self.live && self.graphics_retry_at.is_none(),
             audio_live: self.audio.is_some(),
             width: preset.width(),
             height: preset.height(),
@@ -1237,17 +1405,36 @@ impl App {
         });
     }
 
+    fn has_eligible_remote_peer(&self) -> bool {
+        matches!(&self.room, RoomState::Active(room) if room.peers.iter().any(eligible_remote))
+    }
+
+    fn preview_demand(&self) -> bool {
+        if self.minimized || !self.config.self_preview {
+            return false;
+        }
+        if self.pip_mode {
+            return !self.has_eligible_remote_peer();
+        }
+        let solo_remote = self.config.view_layout != "spotlight"
+            && matches!(&self.room, RoomState::Active(room) if focused_remote(room).is_some());
+        !(self.config.include_self_in_grid && solo_remote)
+    }
+
     fn sync_preview_visibility(&self) {
-        let visible = !self.minimized
-            && self.live
-            && self.config.self_preview
+        let visible = self.live && self.preview_demand()
             && self.tile_rects.iter().any(|r| r.peer_id == "__self__");
-        self.preview_visible.store(visible, Ordering::Release);
+        self.preview_signals.visible.store(visible, Ordering::Release);
     }
 
     fn stop(&mut self) {
         self.start_after_select = false;
         self.live = false;
+        if let RoomState::Active(room) = &mut self.room {
+            if matches!(&room.layout, LayoutMode::Focused(id) if id.0 == "__self__") {
+                room.layout = LayoutMode::AutoGrid;
+            }
+        }
         self.sync_preview_visibility();
         self.audio_failed = false;
         self.capture = None;
@@ -1264,18 +1451,19 @@ impl App {
         }
         let target = self.selected.as_ref().context("공유할 창을 선택하세요")?;
         ensure!(valid_target(target), "선택한 창이 닫혔습니다");
-        let need_capture = self.receivers > 0 || self.config.self_preview;
+        let need_capture = self.receivers > 0 || self.preview_demand();
         let renderer = self.desktop.as_ref().and_then(|d| d.renderer.as_ref());
         if !need_capture {
             self.capture = None;
+            self.bitrate_mbps = 0.0;
         } else if let (None, Some(renderer)) = (&self.capture, renderer) {
             self.capture = Some(CaptureWorker::start(
                 renderer,
                 target.clone(),
                 self.config.preset,
                 self.tx.clone(),
-                self.preview_visible.clone(),
-                self.preview_wake_queued.clone(),
+                self.preview_signals.clone(),
+                Arc::new(AtomicUsize::new(self.receivers)),
                 self.proxy.clone(),
             )?);
             self.last_bitrate_at = Instant::now();
@@ -1284,7 +1472,9 @@ impl App {
         if !self.config.share_game_audio || self.audio_failed || !listeners {
             self.audio = None;
         } else if self.audio.is_none() {
-            self.audio = Some(GameAudioCapturer::start(target.pid, self.tx.clone())?);
+            self.audio = Some(GameAudioCapturer::start(
+                target.pid, self.tx.clone(), self.audio_seq.clone(),
+            )?);
         }
         self.metadata();
         Ok(())
@@ -1392,11 +1582,15 @@ impl App {
         self.invalidate_thumbnails();
         self.capture = None;
         self.audio = None;
+        // An exiting worker may still hold the previous session's counter.
+        self.audio_seq = Arc::default();
         self.mixer = None;
         self.feeds.clear();
         self.receivers = 0;
+        self.pip_peer_id = None;
         self.controls.clear();
         self.tile_rects.clear();
+        self.pending_tile_layout = None;
         self.live = false;
         self.sync_preview_visibility();
         self.audio_failed = false;
@@ -1424,17 +1618,63 @@ impl App {
         self.room = RoomState::Lobby;
     }
 
-    fn pause_peer_net(&mut self, id: &PeerId, paused: bool) {
-        self.control(NetCommand::SetPeerVideoPaused { peer_id: id.clone(), paused });
-        if let Some(feed) = self.feeds.get_mut(id) {
-            feed.reset();
-            feed.last_kf_request = None;
-        }
-        if let RoomState::Active(room) = &mut self.room {
-            if let Some(peer) = room.peers.iter_mut().find(|p| &p.id == id) {
-                peer.fps = 0.0;
+    fn peer_is_visible(&self, peer_id: &PeerId) -> bool {
+        let RoomState::Active(room) = &self.room else { return false };
+        !self.minimized && visible_in_room(
+            room, peer_id, self.pip_mode, self.pip_peer_id.as_ref(),
+            self.config.view_layout == "spotlight",
+            self.live && self.config.self_preview,
+        )
+    }
+
+    fn sync_video_subscriptions(&mut self, now: Instant) {
+        let RoomState::Active(room) = &self.room else { return };
+        let mut changed = false;
+        for peer in &room.peers {
+            let id = &peer.id;
+            let visible = self.peer_is_visible(id);
+            let immediate = self.minimized || peer.video_paused_by_me;
+            let Some(feed) = self.feeds.get_mut(id) else { continue };
+            let Some(paused) = feed.update_subscription(now, immediate, peer.video_live, visible)
+            else { continue };
+
+            changed = true;
+            self.controls.push_back(NetCommand::SetPeerVideoPaused { peer_id: id.clone(), paused });
+            if !paused && peer.video_live {
+                self.controls.push_back(NetCommand::RequestKeyframe { peer_id: id.clone() });
+                // The reliable control queue already owns this request. Avoid
+                // another one from poll_video until the normal retry deadline.
+                feed.last_kf_request = Some(now);
             }
         }
+        if changed {
+            self.flush_controls();
+            self.mark_ui_dirty();
+            self.redraw_video();
+        }
+    }
+
+    fn peer_visibility_changed(&mut self, previous_demand: bool) {
+        self.sync_video_subscriptions(Instant::now());
+        if self.live && previous_demand != self.preview_demand() {
+            self.share_changed();
+        }
+    }
+
+    fn set_pip(&mut self, enabled: bool) {
+        if self.pip_mode == enabled {
+            return;
+        }
+        self.pip_mode = enabled;
+        self.pip_peer_id = None;
+        self.sync_video_subscriptions(Instant::now());
+        if let Some(d) = &mut self.desktop {
+            d.set_pip(enabled);
+        }
+        if self.live {
+            self.share_changed();
+        }
+        self.mark_ui_dirty();
     }
 
     fn minimize(&mut self, minimized: bool) {
@@ -1442,7 +1682,7 @@ impl App {
             return;
         }
         self.minimized = minimized;
-        self.sync_preview_visibility();
+        self.sync_video_subscriptions(Instant::now());
         if minimized {
             if let Some(renderer) = self.desktop.as_mut().and_then(|d| d.renderer.as_mut()) {
                 renderer.release_tiles();
@@ -1450,16 +1690,8 @@ impl App {
         } else {
             self.mark_ui_dirty();
         }
-        if let RoomState::Active(room) = &self.room {
-            let peers: Vec<_> = room
-                .peers
-                .iter()
-                .filter(|p| !p.video_paused_by_me)
-                .map(|p| p.id.clone())
-                .collect();
-            for id in peers {
-                self.pause_peer_net(&id, minimized);
-            }
+        if self.live {
+            self.share_changed();
         }
         self.redraw_video();
     }
@@ -1557,12 +1789,19 @@ impl App {
         let saved_id = self
             .pending_squad_id
             .take()
-            .or_else(|| self.config.saved_squads.iter().find(|s| s.ticket == ticket).map(|s| s.id.clone()))
+            .or_else(|| {
+                self.config.saved_squads.iter()
+                    .find(|s| s.is_host == is_host && s.ticket == ticket)
+                    .map(|s| s.id.clone())
+            })
             .unwrap_or_else(|| new_squad_id(&self.config.saved_squads));
-        let room_secret = self
-            .pending_room_secret
-            .take()
-            .or_else(|| RoomTicket::decode(&ticket).ok().map(|t| t.room_secret));
+        let room_secret = self.pending_room_secret.take().or_else(|| {
+            if is_host {
+                RoomTicket::decode(&ticket).ok().map(|t| t.room_secret)
+            } else {
+                None
+            }
+        });
         self.config.upsert_squad(SavedSquad {
             id: saved_id,
             name: squad_name.clone(),
@@ -1611,13 +1850,14 @@ impl App {
                     if d.is_maximized {
                         d.video_window.set_maximized(false);
                         d.sync_ui_to_video();
+                        d.request_layout();
                     }
                     let _ = d.ui_window.drag_window();
                 }
             }
             WebAction::DragResize { dir } => {
                 if let (Some(d), Some(edge)) = (&self.desktop, parse_resize_dir(&dir)) {
-                    if !d.is_maximized {
+                    if !d.is_maximized && !self.pip_mode {
                         let _ = d.ui_window.drag_resize_window(edge);
                     }
                 }
@@ -1630,6 +1870,7 @@ impl App {
             WebAction::Maximize => {
                 if let Some(d) = &self.desktop {
                     d.video_window.set_maximized(!d.video_window.is_maximized());
+                    d.request_layout();
                 }
             }
             WebAction::Close => events.exit(),
@@ -1666,23 +1907,17 @@ impl App {
                 self.config.self_preview = !self.config.self_preview;
                 self.share_changed();
             }
-            WebAction::TogglePip { enabled } => {
-                if self.pip_mode == enabled {
-                    return;
+            WebAction::TogglePip { enabled } => self.set_pip(enabled),
+            WebAction::SetPipPeer { peer_id } => {
+                if self.pip_mode {
+                    self.pip_peer_id = peer_id.map(PeerId);
+                    self.sync_video_subscriptions(Instant::now());
                 }
-                self.pip_mode = enabled;
-                if let Some(d) = &mut self.desktop {
-                    d.set_pip(enabled);
-                }
-                self.mark_ui_dirty();
             }
             WebAction::SetPipOpacity { opacity } => {
                 self.config.pip_opacity = opacity.clamp(45, 100);
             }
-            WebAction::RefreshWindows => {
-                self.start_after_select = false;
-                self.refresh_windows(true);
-            }
+            WebAction::RefreshWindows => self.refresh_windows(true),
             WebAction::CancelPendingShare => self.start_after_select = false,
             WebAction::SelectWindow { hwnd } => self.select_window(hwnd),
             WebAction::SetQuality { preset } => {
@@ -1693,18 +1928,23 @@ impl App {
                 }
             }
             WebAction::ToggleFocus { peer_id } => {
+                let previous_demand = self.preview_demand();
                 if let RoomState::Active(room) = &mut self.room {
                     room.toggle_focus(PeerId(peer_id));
+                    self.peer_visibility_changed(previous_demand);
                     self.mark_ui_dirty();
                 }
             }
             WebAction::ClearFocus => {
+                let previous_demand = self.preview_demand();
                 if let RoomState::Active(room) = &mut self.room {
                     room.layout = LayoutMode::AutoGrid;
+                    self.peer_visibility_changed(previous_demand);
                     self.mark_ui_dirty();
                 }
             }
             WebAction::Pause { peer_id } => {
+                let previous_demand = self.preview_demand();
                 let id = PeerId(peer_id);
                 if let RoomState::Active(room) = &mut self.room {
                     if let Some(peer) = room.peers.iter_mut().find(|p| p.id == id) {
@@ -1714,7 +1954,7 @@ impl App {
                         if matches!(&room.layout, LayoutMode::Focused(current) if current == &id) {
                             room.layout = LayoutMode::AutoGrid;
                         }
-                        self.pause_peer_net(&id, paused || self.minimized);
+                        self.peer_visibility_changed(previous_demand);
                         self.mark_ui_dirty();
                         self.redraw_video();
                     }
@@ -1722,25 +1962,34 @@ impl App {
             }
             WebAction::Mute { peer_id } => self.gain(&PeerId(peer_id), None),
             WebAction::Gain { peer_id, gain } => self.gain(&PeerId(peer_id), Some(gain)),
-            WebAction::Ping { peer_id, nx, ny } => {
-                self.control(NetCommand::SendTacticalPing {
-                    target_peer: PeerId(peer_id),
-                    nx,
-                    ny,
-                });
+            WebAction::SetViewPrefs {
+                view_layout, split_direction, video_fit, include_self_in_grid,
+                split_ratio, spotlight_ratio, minimal_hud,
+            } => {
+                let previous_demand = self.preview_demand();
+                let c = &mut self.config;
+                if let Some(value) = view_layout {
+                    c.view_layout = value;
+                }
+                if let Some(value) = split_direction {
+                    c.split_direction = value;
+                }
+                c.include_self_in_grid = include_self_in_grid.unwrap_or(c.include_self_in_grid);
+                c.split_ratio = split_ratio.unwrap_or(c.split_ratio);
+                c.spotlight_ratio = spotlight_ratio.unwrap_or(c.spotlight_ratio);
+                c.minimal_hud = minimal_hud.unwrap_or(c.minimal_hud);
+                c.normalize_view();
+                if let Some(fit) = video_fit.filter(|fit| *fit != c.video_fit) {
+                    c.video_fit = fit;
+                    self.redraw_video();
+                }
+                // pump() coalesces config writes while dragging a divider.
+                self.peer_visibility_changed(previous_demand);
+                self.mark_ui_dirty();
             }
             WebAction::TileRects { viewport_width, viewport_height, rects } => {
-                if let Some(renderer) = self.desktop.as_ref().and_then(|d| d.renderer.as_ref()) {
-                    if !viewport_matches((viewport_width, viewport_height), renderer.dimensions()) {
-                        return;
-                    }
-                    self.tile_viewport = renderer.dimensions();
-                } else {
-                    self.tile_viewport = (viewport_width, viewport_height);
-                }
-                self.tile_rects = rects;
-                self.sync_preview_visibility();
-                self.redraw_video();
+                self.pending_tile_layout = Some(((viewport_width, viewport_height), rects));
+                self.apply_pending_layout();
             }
             WebAction::DismissError => {
                 self.last_error = None;
@@ -1752,13 +2001,30 @@ impl App {
         }
     }
 
+    fn apply_pending_layout(&mut self) {
+        let Some(renderer) = self.desktop.as_ref().and_then(|d| d.renderer.as_ref()) else {
+            return;
+        };
+        let size = renderer.dimensions();
+        if let Some((_, rects)) = self.pending_tile_layout.take_if(|(vp, _)| viewport_matches(*vp, size)) {
+            self.tile_rects = rects;
+            self.tile_viewport = size;
+            self.sync_preview_visibility();
+            self.redraw_video();
+        }
+    }
+
     fn peer_telemetry(&self, peer: &RemotePeer) -> UiPeerTelemetry {
         UiPeerTelemetry {
             id: peer.id.0.clone(),
             rtt: peer.rtt_ms,
-            fps: peer.fps.round() as u32,
+            fps: if self.feeds.get(&peer.id).is_some_and(|feed| feed.remote_paused) {
+                0
+            } else {
+                peer.fps.round() as u32
+            },
             res: if peer.height > 0 { format!("{}p", peer.height) } else { String::new() },
-            ready: self.feeds.get(&peer.id).is_some_and(|feed| feed.frame.is_some()),
+            ready: self.feeds.get(&peer.id).is_some_and(|feed| feed.rendered),
         }
     }
 
@@ -1846,7 +2112,16 @@ impl App {
             focused_peer_id,
             pip_mode: self.pip_mode,
             pip_opacity: self.config.pip_opacity,
+            view_layout: self.config.view_layout.clone(),
+            split_direction: self.config.split_direction.clone(),
+            video_fit: self.config.video_fit,
+            include_self_in_grid: self.config.include_self_in_grid,
+            split_ratio: self.config.split_ratio,
+            spotlight_ratio: self.config.spotlight_ratio,
+            minimal_hud: self.config.minimal_hud,
             selected_window_id: self.selected.as_ref().map_or(0, |w| w.hwnd),
+            selected_window_title: self.selected.as_ref().filter(|w| valid_target(w))
+                .map(|w| w.title.clone()).unwrap_or_default(),
             saved_squads,
             windows,
             peers,
@@ -1894,18 +2169,22 @@ impl App {
                         if let Some(mixer) = &self.mixer {
                             apply_gain(mixer, peer);
                         }
-                        if self.minimized || peer.video_paused_by_me {
-                            self.pause_peer_net(&peer_id, true);
-                        }
+                        self.feeds.insert(peer_id, Feed::new(None));
                     }
                 }
+                self.sync_video_subscriptions(Instant::now());
                 self.mark_ui_dirty();
             }
             NetEvent::PeerDisconnected { peer_id } => {
+                let previous_demand = self.preview_demand();
                 if let RoomState::Active(room) = &mut self.room {
                     room.remove_peer(&peer_id);
                 }
                 self.feeds.remove(&peer_id);
+                if self.pip_peer_id.as_ref() == Some(&peer_id) {
+                    self.pip_peer_id = None;
+                }
+                self.peer_visibility_changed(previous_demand);
                 if let Some(mixer) = &self.mixer {
                     mixer.remove_peer(&peer_id);
                 }
@@ -1914,6 +2193,7 @@ impl App {
                 self.redraw_video();
             }
             NetEvent::PeerStreamMeta { peer_id, video_live, audio_live, width, height, fps } => {
+                let previous_demand = self.preview_demand();
                 if let RoomState::Active(room) = &mut self.room {
                     if let Some(peer) = room.peers.iter_mut().find(|p| p.id == peer_id) {
                         peer.width = width;
@@ -1935,18 +2215,16 @@ impl App {
                         let preset = StreamPreset::ALL.into_iter().find(|p| {
                             video_live && p.width() == width && p.height() == height && p.fps() == fps
                         });
-                        if self.feeds.get(&peer_id).map(|feed| feed.preset) != preset {
+                        let feed = self.feeds.entry(peer_id).or_insert_with(|| Feed::new(None));
+                        if feed.preset != preset {
                             peer.fps = 0.0;
-                            if let Some(preset) = preset {
-                                let feed = self.feeds.entry(peer_id).or_insert_with(|| Feed::new(preset));
-                                feed.preset = preset;
-                                feed.begin_recovery();
-                            } else {
-                                self.feeds.remove(&peer_id);
-                            }
+                            feed.reset();
+                            feed.preset = preset;
+                            feed.last_kf_request = None;
                         }
                     }
                 }
+                self.peer_visibility_changed(previous_demand);
                 self.release_idle_mixer();
                 self.mark_ui_dirty();
                 self.redraw_video();
@@ -1958,19 +2236,10 @@ impl App {
                     }
                 }
             }
-            NetEvent::TacticalPing { from_name, target_peer, nx, ny, .. } => {
-                if let Some(desktop) = &self.desktop {
-                    let payload = UiPingEvent {
-                        peer_id: target_peer.0,
-                        nx,
-                        ny,
-                        author: from_name,
-                    };
-                    if let Ok(json) = serde_json::to_string(&payload) {
-                        desktop.eval_js(&format!(
-                            "window.__hgv && window.__hgv.receivePing({json});"
-                        ));
-                    }
+            NetEvent::VideoFrameDropped { peer_id } => {
+                if let Some(feed) = self.feeds.get_mut(&peer_id).filter(|f| !f.remote_paused) {
+                    // Invalidate queued output too. poll_video retries until an IDR arrives.
+                    feed.begin_recovery();
                 }
             }
             NetEvent::VideoCongested => {
@@ -1985,6 +2254,9 @@ impl App {
             }
             NetEvent::ActiveVideoReceiversChanged(count) => {
                 self.receivers = count;
+                if let Some(capture) = &self.capture {
+                    capture.active_receivers.store(count, Ordering::Relaxed);
+                }
                 self.share_changed();
             }
             NetEvent::VideoFrameReceived { peer_id, frame } => {
@@ -1994,6 +2266,9 @@ impl App {
                 let Some(feed) = self.feeds.get_mut(&peer_id) else {
                     return;
                 };
+                if feed.remote_paused {
+                    return;
+                }
                 let Some(renderer) = self.desktop.as_ref().and_then(|d| d.renderer.as_ref()) else {
                     return;
                 };
@@ -2036,10 +2311,12 @@ impl App {
     }
 
     fn workers(&mut self) {
-        if self.live && self.selected.as_ref().is_some_and(|target| !valid_target(target)) {
-            self.stop();
+        if self.selected.as_ref().is_some_and(|target| !valid_target(target)) {
+            if self.live {
+                self.stop();
+                self.last_error = Some("공유하던 창이 닫혔습니다".into());
+            }
             self.selected = None;
-            self.last_error = Some("공유하던 창이 닫혔습니다".into());
             self.mark_ui_dirty();
         }
         if self.capture.as_mut().is_some_and(CaptureWorker::preset_changed) {
@@ -2073,7 +2350,7 @@ impl App {
         if self.minimized {
             return false;
         }
-        (self.preview_visible.load(Ordering::Acquire)
+        (self.preview_signals.visible.load(Ordering::Acquire)
             && self.capture.as_ref().is_some_and(|worker| worker.encoding.load(Ordering::Relaxed)))
             || self.feeds.values().any(|feed| {
                 feed.last_packet
@@ -2097,7 +2374,9 @@ impl App {
             let Some(feed) = self.feeds.get_mut(id) else {
                 continue;
             };
-            let was_ready = feed.frame.is_some();
+            if feed.remote_paused || feed.preset.is_none() {
+                continue;
+            }
             if let Err(error) = feed.poll() {
                 if renderer::is_device_lost(&error) {
                     self.recover_graphics();
@@ -2105,16 +2384,16 @@ impl App {
                 }
                 feed.recover(error);
             }
-            self.ui_dirty |= !was_ready && feed.frame.is_some();
             peer.fps = feed.delivered_fps(now);
-            changed |= std::mem::take(&mut feed.updated);
+            // Decode through the grace period, but don't repaint a hidden feed.
+            changed |= std::mem::take(&mut feed.updated) && feed.hide_pause_at.is_none();
             if self.controls.is_empty() && feed.request_due(now)
                 && self.tx.try_send(NetCommand::RequestKeyframe { peer_id: id.clone() }).is_ok()
             {
                 feed.last_kf_request = Some(now);
             }
         }
-        if self.preview_visible.load(Ordering::Acquire) {
+        if self.preview_signals.visible.load(Ordering::Acquire) {
             changed |= self.capture.as_mut().is_some_and(CaptureWorker::preview_changed);
         }
         changed
@@ -2130,6 +2409,7 @@ impl App {
     }
 
     fn recover_graphics(&mut self) {
+        const NOTICE: &str = "그래픽 장치를 복구하고 있습니다. 잠시 후 화면이 다시 표시됩니다";
         let Some(desktop) = &mut self.desktop else { return };
         self.capture = None;
         self.bitrate_mbps = 0.0;
@@ -2146,10 +2426,20 @@ impl App {
             Ok(renderer) => {
                 desktop.renderer = Some(renderer);
                 self.graphics_retry_at = None;
+                if self.last_error.as_deref() == Some(NOTICE) {
+                    self.last_error = None;
+                }
+                desktop.request_layout();
+                self.apply_pending_layout();
             }
             Err(error) => {
                 tracing::warn!(%error, "graphics device unavailable, retrying");
-                self.graphics_retry_at = Some(Instant::now() + Duration::from_secs(1));
+                let deadline = Instant::now() + Duration::from_secs(1);
+                if self.graphics_retry_at.replace(deadline).is_none() {
+                    self.last_error = Some(NOTICE.into());
+                    self.metadata();
+                    self.mark_ui_dirty();
+                }
                 return;
             }
         }
@@ -2170,7 +2460,7 @@ impl App {
             return Ok(());
         };
         let scale = desktop.video_window.scale_factor() as f32;
-        let self_tex = if self.preview_visible.load(Ordering::Acquire) {
+        let self_tex = if self.preview_signals.visible.load(Ordering::Acquire) {
             self.capture.as_ref().and_then(CaptureWorker::preview_texture)
         } else {
             None
@@ -2184,6 +2474,7 @@ impl App {
             (1.0_f32, 1.0_f32)
         };
         let mut tiles: Vec<(TileRect, &ID3D11Texture2D)> = Vec::new();
+        let mut ids = Vec::with_capacity(self.tile_rects.len());
         for dom in &self.tile_rects {
             let rect = TileRect {
                 x: dom.x * sx,
@@ -2194,16 +2485,29 @@ impl App {
             if dom.peer_id == "__self__" {
                 if let Some(tex) = self_tex.as_ref() {
                     tiles.push((rect, tex));
+                    ids.push(None);
                 }
-            } else if let Some(feed) = self.feeds.get(&PeerId(dom.peer_id.clone())) {
+            } else {
+                let id = PeerId(dom.peer_id.clone());
+                let Some(feed) = self.feeds.get(&id) else { continue };
                 if let Some(frame) = feed.frame.as_ref() {
                     debug_assert!(feed.awaiting_keyframe
-                        || (frame.width, frame.height) == (feed.preset.width(), feed.preset.height()));
+                        || feed.preset.is_some_and(|preset|
+                            (frame.width, frame.height) == (preset.width(), preset.height())));
                     tiles.push((rect, &frame.texture));
+                    ids.push(Some(id));
                 }
             }
         }
-        renderer.render_video_tiles(&tiles, scale)
+        let rendered = renderer.render_video_tiles(&tiles, scale, self.config.video_fit)?;
+        for (i, id) in ids.into_iter().enumerate() {
+            if let Some(feed) = id.and_then(|id| self.feeds.get_mut(&id)) {
+                let ready = rendered.contains(&i);
+                self.ui_dirty |= feed.rendered != ready;
+                feed.rendered = ready;
+            }
+        }
+        Ok(())
     }
 
     fn pump(&mut self, events: &ActiveEventLoop) {
@@ -2215,11 +2519,7 @@ impl App {
                 self.set_sharing(!self.live);
             }
             if in_room && f9_pressed(key_state(VK_F10.0), &mut self.f10_down) {
-                self.pip_mode = !self.pip_mode;
-                if let Some(d) = &mut self.desktop {
-                    d.set_pip(self.pip_mode);
-                }
-                self.mark_ui_dirty();
+                self.set_pip(!self.pip_mode);
             }
             if let Some(d) = &self.desktop {
                 self.minimize(d.video_window.is_minimized().unwrap_or(false));
@@ -2249,6 +2549,7 @@ impl App {
             }
         }
 
+        self.sync_video_subscriptions(now);
         self.flush_controls();
         let video_changed = self.poll_video(now);
         let in_room = matches!(self.room, RoomState::Active(_));
@@ -2265,6 +2566,9 @@ impl App {
             self.redraw_video();
         }
         let mut wake = self.next_tick;
+        if let Some(deadline) = self.feeds.values().filter_map(|f| f.hide_pause_at).min() {
+            wake = wake.min(deadline);
+        }
         if let Some(d) = &mut self.desktop {
             if !d.shown && now >= d.show_deadline {
                 d.reveal();
@@ -2288,7 +2592,7 @@ impl ApplicationHandler<AppWake> for App {
     fn user_event(&mut self, events: &ActiveEventLoop, event: AppWake) {
         match event {
             AppWake::PreviewFrame => {
-                self.preview_wake_queued.store(false, Ordering::Release);
+                self.preview_signals.wake_queued.store(false, Ordering::Release);
             }
             AppWake::Network => {
                 self.inbox.wake_queued.store(false, Ordering::Release);
@@ -2353,11 +2657,13 @@ impl ApplicationHandler<AppWake> for App {
                 if self.minimized || size.width == 0 || size.height == 0 {
                     return;
                 }
-                d.resize_webview(size.width, size.height);
                 d.sync_video_to_ui();
-                if let Err(err) = d.resize_video(size, &mut self.config, self.pip_mode) {
-                    self.graphics_error(events, err);
-                }
+                let size = d.ui_window.inner_size();
+                d.resize_webview(size.width, size.height);
+            }
+            (true, WindowEvent::ScaleFactorChanged { .. }) => {
+                d.sync_ui_to_video();
+                d.request_layout();
             }
             (true, WindowEvent::Moved(_)) if !self.minimized => d.sync_ui_to_video(),
             (true, WindowEvent::Resized(size)) => {
@@ -2371,13 +2677,16 @@ impl ApplicationHandler<AppWake> for App {
                         self.ui_dirty = true;
                         configure_dwm_window(d.video_hwnd, !maximized);
                         configure_dwm_window(d.ui_hwnd, !maximized);
+                        d.request_layout();
                     }
                     d.sync_ui_to_video();
-                    if let Err(err) = d.resize_video(size, &mut self.config, self.pip_mode) {
+                    let current = d.video_window.inner_size();
+                    if let Err(err) = d.resize_video(current, &mut self.config, self.pip_mode) {
                         self.minimize(false);
                         self.graphics_error(events, err);
                         return;
                     }
+                    self.apply_pending_layout();
                 }
                 self.minimize(minimized);
             }
@@ -2469,8 +2778,112 @@ mod tests {
     }
 
     #[test]
+    fn hidden_feed_keeps_its_frame_until_two_uninterrupted_seconds() {
+        let mut feed = Feed::new(Some(StreamPreset::P1080Fps60));
+        let start = Instant::now();
+        feed.last_packet = Some(start);
+        feed.rendered = true;
+        assert_eq!(feed.update_subscription(start, false, true, false), None);
+        assert_eq!(feed.hide_pause_at, Some(start + Duration::from_secs(2)));
+        let quick = start + Duration::from_millis(1999);
+        assert_eq!(feed.update_subscription(quick, false, true, false), None);
+        assert_eq!(feed.update_subscription(quick, false, true, true), None);
+        assert!(feed.hide_pause_at.is_none());
+        assert!(feed.rendered);
+
+        assert_eq!(feed.update_subscription(quick, false, true, false), None);
+        let end = quick + Duration::from_secs(2);
+        assert_eq!(feed.hide_pause_at, Some(end));
+        assert_eq!(feed.update_subscription(end, false, true, false), Some(true));
+        assert!(feed.remote_paused && !feed.rendered);
+        assert!(feed.hide_pause_at.is_none() && feed.last_packet.is_none());
+        assert!(!feed.request_due(end));
+        assert_eq!(feed.update_subscription(end, false, true, false), None);
+        assert_eq!(feed.update_subscription(end, false, true, true), Some(false));
+        assert!(feed.request_due(end));
+        assert_eq!(feed.update_subscription(end, false, true, true), None);
+    }
+
+    #[test]
+    fn manual_pause_or_minimize_overrides_grace_even_between_streams() {
+        let mut feed = Feed::new(Some(StreamPreset::P720Fps30));
+        let now = Instant::now();
+        assert_eq!(feed.update_subscription(now, false, true, false), None);
+        assert_eq!(feed.update_subscription(now, true, true, false), Some(true));
+        assert!(feed.hide_pause_at.is_none());
+        assert_eq!(feed.update_subscription(now, true, false, false), None);
+        assert_eq!(feed.update_subscription(now, false, false, false), Some(false));
+        assert_eq!(feed.update_subscription(now, true, false, false), Some(true));
+        assert_eq!(feed.update_subscription(now, false, true, true), Some(false));
+        assert_eq!(feed.update_subscription(now, false, true, false), None);
+        assert_eq!(feed.update_subscription(now, false, false, false), None);
+        assert!(feed.hide_pause_at.is_none());
+    }
+
+    #[test]
+    fn stale_focus_falls_back_to_grid() {
+        let a = PeerId("a".into());
+        let mut room = viewing_room();
+        for id in ["gone", "__self__", "b"] {
+            room.layout = LayoutMode::Focused(PeerId(id.into()));
+            room.peers[1].video_live = false;
+            assert!(visible_in_room(&room, &a, false, None, false, false));
+        }
+        room.peers[1].video_live = true;
+        room.peers[1].video_paused_by_me = true;
+        assert!(visible_in_room(&room, &a, false, None, false, true));
+    }
+
+    fn viewing_room() -> ActiveRoom {
+        let a = PeerId("a".into());
+        let b = PeerId("b".into());
+        let mut room = ActiveRoom {
+            is_host: true,
+            squad_name: String::new(),
+            ticket: String::new(),
+            self_id: PeerId("me".into()),
+            self_name: String::new(),
+            peers: Vec::new(),
+            layout: LayoutMode::AutoGrid,
+        };
+        for id in [&a, &b] {
+            room.upsert_peer(id.clone(), String::new());
+        }
+        for peer in &mut room.peers {
+            peer.video_live = true;
+        }
+        room
+    }
+
+    #[test]
+    fn grid_focus_spotlight_and_pip_select_only_eligible_streams() {
+        let a = PeerId("a".into());
+        let b = PeerId("b".into());
+        let mut room = viewing_room();
+        assert!(visible_in_room(&room, &a, false, None, false, true));
+        assert!(visible_in_room(&room, &b, false, None, false, true));
+        assert!(visible_in_room(&room, &a, true, None, false, true));
+        room.toggle_focus(b.clone());
+        assert!(!visible_in_room(&room, &a, false, None, false, true));
+        assert!(visible_in_room(&room, &a, false, None, true, true));
+        assert!(visible_in_room(&room, &b, true, None, false, true));
+        assert!(!visible_in_room(&room, &b, true, Some(&a), true, true));
+        room.peers[0].video_paused_by_me = true;
+        assert!(visible_in_room(&room, &b, true, Some(&a), true, true));
+        assert!(!visible_in_room(&room, &a, false, None, true, true));
+        room.peers[0].video_paused_by_me = false;
+        room.toggle_focus(PeerId("__self__".into()));
+        for id in [&a, &b] {
+            assert!(!visible_in_room(&room, id, false, None, false, true));
+        }
+        assert!(visible_in_room(&room, &a, true, None, false, true));
+        room.peers[0].video_live = false;
+        assert!(visible_in_room(&room, &b, true, None, false, true));
+    }
+
+    #[test]
     fn frame_count_expires_without_changing_the_negotiated_preset() {
-        let mut feed = Feed::new(StreamPreset::P1440Fps60);
+        let mut feed = Feed::new(Some(StreamPreset::P1440Fps60));
         let start = Instant::now();
         feed.delivered
             .extend([start, start + Duration::from_millis(500)]);
@@ -2478,12 +2891,12 @@ mod tests {
         assert_eq!(feed.delivered_fps(start + Duration::from_secs(1)), 1.0);
         feed.reset();
         assert_eq!(feed.delivered_fps(start + Duration::from_secs(1)), 0.0);
-        assert_eq!(feed.preset, StreamPreset::P1440Fps60);
+        assert_eq!(feed.preset, Some(StreamPreset::P1440Fps60));
     }
 
     #[test]
     fn waiting_feed_limits_requests_across_decoder_resets() {
-        let mut feed = Feed::new(StreamPreset::P1080Fps60);
+        let mut feed = Feed::new(Some(StreamPreset::P1080Fps60));
         let now = Instant::now();
         assert!(feed.request_due(now));
         feed.last_kf_request = Some(now);
@@ -2522,6 +2935,11 @@ mod tests {
             (r#"{"type":"toggleAudio"}"#, WebAction::ToggleAudio),
             (r#"{"type":"toggleSelfPreview"}"#, WebAction::ToggleSelfPreview),
             (r#"{"type":"togglePip","enabled":true}"#, WebAction::TogglePip { enabled: true }),
+            (
+                r#"{"type":"setPipPeer","peerId":"p1"}"#,
+                WebAction::SetPipPeer { peer_id: Some("p1".into()) },
+            ),
+            (r#"{"type":"setPipPeer","peerId":null}"#, WebAction::SetPipPeer { peer_id: None }),
             (r#"{"type":"setPipOpacity","opacity":75}"#, WebAction::SetPipOpacity { opacity: 75 }),
             (r#"{"type":"refreshWindows"}"#, WebAction::RefreshWindows),
             (r#"{"type":"cancelPendingShare"}"#, WebAction::CancelPendingShare),
@@ -2546,8 +2964,12 @@ mod tests {
                 WebAction::Gain { peer_id: "p1".into(), gain: 1.25 },
             ),
             (
-                r#"{"type":"ping","peerId":"p1","nx":0.42,"ny":0.68}"#,
-                WebAction::Ping { peer_id: "p1".into(), nx: 0.42, ny: 0.68 },
+                r#"{"type":"setViewPrefs","videoFit":"Cover","minimalHud":true}"#,
+                WebAction::SetViewPrefs {
+                    view_layout: None, split_direction: None, video_fit: Some(VideoFit::Cover),
+                    include_self_in_grid: None, split_ratio: None, spotlight_ratio: None,
+                    minimal_hud: Some(true),
+                },
             ),
             (r#"{"type":"dismissError"}"#, WebAction::DismissError),
             (
@@ -2597,7 +3019,7 @@ mod tests {
 
     #[test]
     fn recovery_requests_an_immediate_idr_then_rate_limits_retries() {
-        let mut feed = Feed::new(StreamPreset::P720Fps30);
+        let mut feed = Feed::new(Some(StreamPreset::P720Fps30));
         let now = Instant::now();
         feed.awaiting_keyframe = false;
         feed.last_kf_request = Some(now);
@@ -2634,7 +3056,15 @@ mod tests {
             focused_peer_id: None,
             pip_mode: false,
             pip_opacity: 95,
+            view_layout: "auto".into(),
+            split_direction: "auto".into(),
+            video_fit: VideoFit::Contain,
+            include_self_in_grid: false,
+            split_ratio: 0.5,
+            spotlight_ratio: 0.75,
+            minimal_hud: false,
             selected_window_id: 42,
+            selected_window_title: "game".into(),
             saved_squads: vec![UiSavedSquad {
                 id: "s".into(), name: "team".into(), role: "방장",
                 members_online: 0, last_used: "now".into(), live: false,
@@ -2652,7 +3082,9 @@ mod tests {
             "squadName":"team", "nickname":"player", "error":"", "live":true,
             "preset":"P720Fps30", "bitrateMbps":"2.5", "gameAudio":true,
             "selfPreview":false, "copied":false, "focusedPeerId":null, "pipMode":false,
-            "pipOpacity":95, "selectedWindowId":42,
+            "pipOpacity":95, "selectedWindowId":42, "selectedWindowTitle":"game",
+            "viewLayout":"auto", "splitDirection":"auto", "videoFit":"Contain",
+            "includeSelfInGrid":false, "splitRatio":0.5, "spotlightRatio":0.75, "minimalHud":false,
             "savedSquads":[{"id":"s","name":"team","role":"방장","membersOnline":0,
                 "lastUsed":"now","live":false}],
             "windows":[{"id":42,"title":"game","exe":"x.exe","game":true}],
@@ -2666,7 +3098,5 @@ mod tests {
         let url = "data:image/png;base64,AA==";
         let thumbs = HashMap::from([(42_isize, url.to_owned())]);
         assert_eq!(to_value(thumbs).unwrap(), json!({"42":url}));
-        let ping = UiPingEvent { peer_id: "me".into(), nx: 0.25, ny: 0.5, author: "a".into() };
-        assert_eq!(to_value(ping).unwrap(), json!({"peerId":"me","nx":0.25,"ny":0.5,"author":"a"}));
     }
 }

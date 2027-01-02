@@ -34,7 +34,7 @@
     --raised: rgba(31, 36, 48, 0.92);
     --raised-hover: rgba(40, 46, 61, 0.96);
     --raised-active: rgba(49, 57, 75, 0.98);
-    --glass: rgba(19, 22, 30, 0.86);
+    --glass: rgba(19, 22, 30, 0.95);
     --glass-heavy: rgba(17, 20, 28, 0.93);
     --hairline: rgba(216, 224, 238, 0.08);
     --hairline-soft: rgba(216, 224, 238, 0.05);
@@ -42,15 +42,15 @@
     --specular: rgba(216, 224, 238, 0.09);
     --ink: #dce2ec;
     --ink-dim: rgba(220, 226, 236, 0.84);
-    --secondary: #98a2b3;
-    --muted: #838d9e;
+    --secondary: #b2bbca;
+    --muted: #a6b0c1;
     --dark-ink: #0e1015;
     --cta-bg: #236b52;
     --cta-hover: #267358;
     --cta-active: #1d5a45;
     --cta-border: rgba(114, 221, 178, 0.28);
     --cta-ink: #e8f6ef;
-    --mint: #4ec493;
+    --mint: #61daa9;
     --mint-soft: rgba(78, 196, 147, 0.12);
     --mint-border: rgba(78, 196, 147, 0.28);
     --coral: #e05d55;
@@ -94,7 +94,6 @@
     z-index: 100;
   }
   body.demo-mode .demo-switcher { display: flex; }
-  @media (max-width: 920px) { .demo-hint { display: none; } }
   .demo-chip {
     border: 1px solid transparent; background: transparent; color: var(--secondary);
     font-family: var(--font); font-size: 12px; font-weight: 500;
@@ -105,11 +104,6 @@
   .demo-chip.active {
     background: var(--cta-bg); color: var(--cta-ink); border: 1px solid var(--cta-border); font-weight: 600;
   }
-  .demo-hint {
-    font-size: 11.5px; color: var(--secondary); padding: 0 10px 0 6px;
-    border-left: 1px solid var(--hairline);
-  }
-
   /* App viewport */
   .app-shell {
     color-scheme: dark;
@@ -165,7 +159,7 @@
 
   /* Titlebar */
   .titlebar {
-    height: 42px; flex-shrink: 0;
+    position: relative; height: 44px; flex-shrink: 0;
     display: flex; align-items: center; justify-content: space-between;
     padding: 0 0 0 14px;
     background: rgba(14, 16, 21, 0.94);
@@ -173,6 +167,48 @@
     z-index: 30;
   }
   .app-shell.pip-mode .titlebar { display: none; }
+  .switcher {
+    position: absolute; left: 50%; transform: translateX(-50%); max-width: calc(100% - 680px);
+    display: flex; align-items: center; gap: 2px; padding: 3px;
+    border: 1px solid var(--hairline-strong); border-radius: 999px;
+    background: #191c23; box-shadow: inset 0 1px var(--hairline-soft);
+  }
+  .switcher button, .segmented button {
+    display: flex; align-items: center; justify-content: center; gap: 6px; min-width: 0;
+    font: 500 12px var(--font); color: var(--secondary); cursor: pointer;
+    background: transparent; border: 0; border-radius: 999px; height: 24px;
+    padding: 0 10px; white-space: nowrap;
+  }
+  .switcher button:first-child { flex-shrink: 0; }
+  .switcher button svg { flex-shrink: 0; }
+  .switcher button:nth-child(2) { margin-left: 9px; }
+  .switcher button:first-child:not(:last-child)::after {
+    content: ""; position: relative; left: 15px; width: 1px; height: 12px;
+    background: var(--hairline-strong); margin-left: -6px;
+  }
+  .switcher button span:last-child { overflow: hidden; text-overflow: ellipsis; max-width: 86px; }
+  .switcher .dot { width: 5px; height: 5px; }
+  .switcher button:hover, .segmented button:hover { background: var(--raised-hover); color: var(--ink); }
+  :is(.switcher,.segmented) button[aria-pressed=true] {
+    background: #353d4d; color: #e2e8f2; box-shadow: inset 0 1px var(--hairline-strong), 0 1px 4px #101217;
+  }
+  .titlebar:has(.switcher:not([hidden])) .tb-left { max-width: calc(50% - 208px); }
+  @media (max-width: 1160px) {
+    .titlebar .brand-name, .titlebar .tb-bitrate { display: none; }
+    .titlebar .switcher { max-width: calc(100% - 664px); }
+  }
+  @media (max-width: 980px) {
+    .titlebar .tb-actions span, .titlebar .tb-status.live, .titlebar .tb-sep:nth-child(4) { display: none; }
+    .titlebar .switcher { max-width: calc(100% - 462px); }
+    .titlebar .tb-actions button { width: 29px; justify-content: center; padding: 0; }
+  }
+  @media (max-width: 820px) {
+    .titlebar .win-btn { width: 32px; }
+    .titlebar .switcher { max-width: calc(100% - 398px); }
+    .titlebar .switcher button { padding: 0 6px; gap: 4px; }
+    .titlebar:has(.switcher:not([hidden])) .tb-left { max-width: 25%; }
+    .titlebar .switcher button:first-child:not(:last-child)::after { left: 11px; }
+  }
   .tb-left, .tb-right { display: flex; align-items: center; height: 100%; }
   .tb-left { gap: 11px; flex: 1; min-width: 0; }
   .brand { display: flex; align-items: center; gap: 9px; flex-shrink: 0; }
@@ -224,7 +260,7 @@
     transition: background 120ms ease, color 120ms ease;
   }
   .win-btn:hover { background: rgba(216, 224, 238, 0.07); color: var(--ink); }
-  .win-btn.close:hover { background: rgba(204, 62, 66, 0.85); color: #f6eaea; }
+  .win-btn.close:hover { background: #ac373e; color: #f6eaea; }
   .win-btn:not(.maximized) .restore-icon, .win-btn.maximized svg:first-child { display: none; }
 
   /* Workspace container */
@@ -365,7 +401,7 @@
 
   /* ==================== STAGE (WAITING + LIVE VIDEO) ==================== */
   .stage {
-    position: relative; z-index: 1; flex: 1; min-height: 0;
+    position: relative; z-index: 1; flex: 1; min-height: 0; min-width: 0;
     padding: 10px 10px 80px 10px;
     display: flex; align-items: center; justify-content: center;
   }
@@ -426,16 +462,45 @@
 
   /* Live Video Grid */
   .tile-grid {
-    width: 100%; height: 100%;
-    display: grid; gap: 8px;
+    width: 100%; height: 100%; min-height: 0; min-width: 0;
+    position: relative; display: grid; gap: 8px;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-template-rows: repeat(2, minmax(0, 1fr));
   }
-  .tile-grid.count-1 { grid-template-columns: 1fr; grid-template-rows: 1fr; }
-  .tile-grid.count-2 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr; }
-  .tile-grid.count-3 .tile:nth-child(3) {
+  .tile-grid.pair { grid-template-rows: 1fr; }
+  .tile-grid.single { grid-template: 1fr / 1fr; }
+  .tile-grid.stack { grid-template: repeat(3, minmax(0, 1fr)) / 1fr; }
+  .tile-grid.trio .tile:nth-child(3) {
     grid-column: 1 / -1; justify-self: center; width: calc(50% - 4px);
   }
+  .tile-grid.horizontal, .tile-grid.spotlight {
+    grid-template-columns: var(--main) 6px var(--rest);
+    grid-template-rows: repeat(var(--rows, 1), minmax(0, 1fr)); column-gap: 0;
+  }
+  .tile-grid.vertical { grid-template: var(--main) 6px var(--rest) / 1fr; row-gap: 0; }
+  .tile-grid:is(.horizontal,.spotlight) .tile:first-child { grid-area: 1 / 1 / -1 / 2; }
+  .tile-grid:is(.horizontal,.spotlight) .tile:not(:first-child) { grid-column: 3; }
+  .tile-grid.vertical .tile:nth-child(2) { grid-row: 3; }
+  .split-gutter {
+    grid-area: 1 / 2 / -1 / 3; cursor: col-resize; touch-action: none;
+    display: grid; place-items: center; border: 0; background: var(--void);
+  }
+  .vertical .split-gutter { grid-area: 2 / 1 / 3 / -1; cursor: row-resize; }
+  .split-gutter::after { content: ""; background: #7b879c; width: 2px; height: 42px; border-radius: 3px; }
+  .vertical .split-gutter::after { width: 42px; height: 2px; }
+  .split-gutter:is(:hover, :active, :focus-visible)::after { background: var(--mint); }
+  .minimal-hud .tile:not(:hover,:focus-within) :is(.peer-pill,.self-stage-actions),
+  .minimal-hud .self-preview:not(:hover) .self-badge { opacity: 0; pointer-events: none; }
+  .app-shell.cover .demo-feed { object-fit: cover; }
+  .tile-grid:not(.single) .self-stage-actions { display: none; }
+  .tile-grid .tile { container-type: inline-size; min-width: 0; min-height: 0; }
+  @container (max-width: 310px) {
+    .tile .tile-stats, .tile .hud-div, .tile .peer-res { display: none; }
+    .tile .tile-hud { max-width: calc(100% - 12px); right: 6px; gap: 3px; padding: 0 4px; }
+    .tile .vol-range { min-width: 0; }
+    .tile .mini-icon-btn { flex-shrink: 0; }
+  }
+  @container (max-width: 155px) { .tile .vol-range { display: none; } }
   .app-shell.pip-mode .tile-grid { grid-template-columns: 1fr; grid-template-rows: 1fr; gap: 0; }
   .app-shell.pip-mode .tile { border-radius: 16px; border: 0; }
   .app-shell.pip-mode .tile:not(.pip-active) { display: none; }
@@ -445,17 +510,17 @@
     border-radius: 13px; overflow: hidden;
     background: #11141c;
     border: 1px solid rgba(216, 224, 238, 0.06);
-    cursor: crosshair;
+    cursor: pointer;
     transition: border-color 180ms ease;
   }
   .tile:hover { border-color: rgba(216, 224, 238, 0.16); }
-  .tile canvas.demo-feed { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .tile canvas.demo-feed { object-fit: contain; position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 
   /* Tile Bottom-Left Peer Badge */
   .peer-pill {
     position: absolute; left: 10px; bottom: 10px; z-index: 5;
     height: 30px; padding: 0 6px 0 11px; border-radius: 999px;
-    background: rgba(17, 20, 28, 0.72);
+    background: var(--glass-heavy);
     backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
     border: 1px solid rgba(216, 224, 238, 0.1);
     display: inline-flex; align-items: center; gap: 7px;
@@ -473,10 +538,13 @@
   .mini-icon-btn:hover { background: rgba(216, 224, 238, 0.12); color: var(--ink); }
   .mini-icon-btn.muted { color: var(--muted); }
 
-  .self-stage { cursor: default; }
+  .focused { cursor: default; }
   .self-stage .peer-pill {
     top: 10px; bottom: auto; padding-right: 11px;
     background: var(--glass-heavy); font-size: 12px; font-weight: 500;
+  }
+  .self-stage .enable-preview {
+    position: absolute; inset: 0; margin: auto; width: max-content; height: 36px;
   }
   .self-stage .peer-res { color: var(--secondary); }
   .self-stage-actions {
@@ -495,7 +563,7 @@
   .tile-hud {
     position: absolute; top: 10px; right: 10px; z-index: 6;
     height: 34px; padding: 0 6px 0 11px; border-radius: 11px;
-    background: rgba(17, 20, 28, 0.78);
+    background: var(--glass-heavy);
     backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
     border: 1px solid rgba(216, 224, 238, 0.11);
     display: inline-flex; align-items: center; gap: 6px;
@@ -528,70 +596,10 @@
   }
   .vol-range:hover::-webkit-slider-thumb { transform: scale(1.18); }
 
-  /* Right-click Ping Hint */
-  .ping-hint {
-    position: absolute; bottom: 12px; right: 12px; z-index: 4;
-    padding: 6px 12px; border-radius: 999px;
-    background: rgba(17, 20, 28, 0.62); backdrop-filter: blur(12px);
-    border: 1px solid rgba(216, 224, 238, 0.08);
-    font-size: 11px; color: var(--secondary);
-    opacity: 0; transition: opacity 160ms ease; pointer-events: none;
-  }
-  .tile:hover .ping-hint { opacity: 0.9; }
-  .app-shell.pip-mode .ping-hint { display: none; }
-
-  /* ==================== TACTICAL PING OVERLAY ==================== */
-  .ping-layer { position: absolute; inset: 0; pointer-events: none; z-index: 12; }
-  .ping-toast {
-    position: absolute; top: 52px; left: 50%; transform: translateX(-50%); z-index: 35;
-    max-width: calc(100% - 32px); padding: 8px 14px; border-radius: 11px;
-    border-color: var(--coral-border); pointer-events: none; font-size: 12.5px;
-    overflow-wrap: anywhere;
-  }
-  .ping-marker {
-    position: absolute; z-index: 12; pointer-events: none;
-    transform: translate(-50%, -50%);
-    animation: pingFade 2.5s var(--ease-out) forwards;
-  }
-  .ping-ring {
-    position: absolute; left: 50%; top: 50%;
-    width: 52px; height: 52px; border-radius: 50%;
-    border: 2px solid var(--coral);
-    transform: translate(-50%, -50%) scale(0.25);
-    animation: pingExpand 0.9s var(--ease-out) 2;
-  }
-  .ping-dot {
-    width: 10px; height: 10px; border-radius: 50%;
-    background: var(--coral); border: 2px solid var(--ink);
-    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.6);
-    animation: pingPop 260ms var(--ease-spring);
-  }
-  .ping-tag {
-    position: absolute; left: 50%; top: -32px; transform: translateX(-50%);
-    padding: 5px 10px; border-radius: 999px; white-space: nowrap;
-    background: rgba(17, 20, 28, 0.88); backdrop-filter: blur(12px);
-    border: 1px solid rgba(224, 93, 85, 0.48);
-    font-size: 11px; font-weight: 600; color: var(--ink);
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
-  }
-  @keyframes pingPop {
-    0% { transform: scale(0.2); }
-    70% { transform: scale(1.25); }
-    100% { transform: scale(1); }
-  }
-  @keyframes pingExpand {
-    0% { transform: translate(-50%, -50%) scale(0.22); opacity: 0.95; }
-    100% { transform: translate(-50%, -50%) scale(1.35); opacity: 0; }
-  }
-  @keyframes pingFade {
-    0%, 78% { opacity: 1; }
-    100% { opacity: 0; }
-  }
-
   /* ==================== SELF-PREVIEW MINI CARD ==================== */
   .self-preview {
     position: absolute; right: 16px; bottom: 82px; z-index: 15;
-    width: 224px; height: 126px; border-radius: 14px; overflow: hidden;
+    width: clamp(132px, 19%, 224px); aspect-ratio: 16 / 9; border-radius: 13px; overflow: hidden;
     border: 1px solid var(--hairline-strong);
     box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
     background: #12151e;
@@ -601,6 +609,7 @@
   body.native-transparent .tile, body.native-transparent .self-preview { background: transparent; }
   body.native-transparent #selfCanvas { display: none; }
   .app-shell.pip-mode .self-preview { display: none; }
+  .workspace:has(.spotlight) .self-preview { right: calc(22px + (100% - 26px) * var(--sidebar)); }
   .self-preview canvas { width: 100%; height: 100%; display: block; }
   .self-badge {
     position: absolute; left: 8px; bottom: 8px;
@@ -624,7 +633,7 @@
 
   /* Native frameless 8-edge resize handles */
   .resize-edge { position: fixed; z-index: 90; display: none; }
-  body.native-transparent .resize-edge { display: block; }
+  body.native-transparent .app-shell:not(.maximized, .pip-mode) .resize-edge { display: block; }
   .resize-edge[data-resize="n"]  { top: 0; left: 6px; right: 6px; height: 5px; cursor: ns-resize; }
   .resize-edge[data-resize="s"]  { bottom: 0; left: 6px; right: 6px; height: 5px; cursor: ns-resize; }
   .resize-edge[data-resize="w"]  { left: 0; top: 6px; bottom: 6px; width: 5px; cursor: ew-resize; }
@@ -699,19 +708,20 @@
   /* In-place Mixer slots */
   .mixer-tracks { display: flex; align-items: center; gap: 8px; padding: 0 4px; }
   .mixer-slot {
-    width: 180px; padding: 8px 12px; border-radius: 11px;
+    width: clamp(110px, calc((100vw - 386px) / 3), 180px); padding: 8px 12px; border-radius: 11px;
     background: rgba(216, 224, 238, 0.03); border: 1px solid var(--hairline-soft);
     display: flex; flex-direction: column; gap: 5px;
   }
   .mixer-top { display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
   .mixer-top .pct { font-family: var(--mono); font-size: 11px; color: var(--secondary); font-variant-numeric: tabular-nums; }
   .mixer-bot { display: flex; align-items: center; gap: 6px; }
-  .mixer-bot .vol-range { flex: 1; width: auto; }
+  .mixer-bot .vol-range { flex: 1; width: auto; min-width: 0; }
   @media (max-width: 780px) {
-    .dock-btn { padding: 0 8px; }
-    .dock-btn .source-name { max-width: 96px; }
-    .mixer-slot { width: 150px; }
-    .mixer-bot .vol-range { min-width: 0; }
+    .dock .keycap, #dockAudio span { display: none; }
+    .dock-btn { padding: 0 6px; }
+    .dock-btn .source-name { max-width: 94px; }
+    .mixer-slot { width: clamp(104px, calc((100vw - 306px) / 3), 155px); padding: 6px; }
+    .mixer-tracks { gap: 4px; }
   }
 
   /* ==================== POPOVERS (SOURCE THUMBNAILS & QUALITY) ==================== */
@@ -793,7 +803,7 @@
   .pip-bar {
     position: absolute; top: 10px; left: 10px; right: 10px;
     height: 38px; padding: 0 10px 0 14px; border-radius: 11px;
-    background: rgba(17, 20, 28, 0.82); backdrop-filter: blur(20px);
+    background: var(--glass-heavy); backdrop-filter: blur(20px);
     border: 1px solid rgba(216, 224, 238, 0.12);
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     opacity: 0; transition: opacity 160ms ease; pointer-events: auto;
@@ -805,6 +815,14 @@
     background: transparent; color: var(--secondary); font-family: var(--font);
     font-size: 11.5px; font-weight: 500; cursor: pointer;
   }
+  .pip-mode .pip-bar, .pip-mode .peer-pill {
+    background: rgba(17, 20, 28, var(--pip-opacity, .95));
+  }
+  .pip-mode :is(.pip-peers, .pip-right, .peer-pill) {
+    background-color: var(--glass-heavy); border-radius: 8px;
+  }
+  .pip-mode .pip-right { padding-left: 6px; }
+  .pip-mode .peer-pill { border-radius: 999px; }
   .pip-peer-btn.active { background: rgba(216, 224, 238, 0.14); color: var(--ink); }
   .pip-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
   @media (max-width: 390px) {
@@ -812,6 +830,30 @@
     .pip-opacity-label { display: none; }
   }
   .pip-opacity-label { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .view-picker {
+    width: 380px; background-color: rgba(29, 28, 30, .97); padding: 16px;
+    display: grid; gap: 12px; max-height: calc(100vh - 146px); overflow: auto;
+  }
+  .view-row, .view-toggle {
+    display: flex; align-items: center; justify-content: space-between;
+    color: var(--ink); font: 500 12.5px var(--font);
+  }
+  .segmented { display: flex; padding: 3px; border-radius: 10px; background: #101217; gap: 2px; }
+  .segmented button { border-radius: 8px; min-width: 51px; height: 27px; }
+  .view-toggle { background: transparent; border: none; cursor: pointer; padding: 0 2px 0 0; }
+  .view-toggle::after {
+    content: ""; width: 32px; height: 18px; border-radius: 20px;
+    background: radial-gradient(circle at 9px, var(--ink) 5px, transparent 6px), #464c59;
+  }
+  .view-toggle[aria-checked=true]::after {
+    background: radial-gradient(circle at 23px, #14372a 5px, transparent 6px), var(--mint);
+  }
+  .view-help { white-space: nowrap; border-top: 1px solid var(--hairline-strong); padding-top: 11px; color: var(--secondary); font-size: 11px; }
+  #resumeAll { height: 38px; padding: 0 22px; }
+  .seat-card:has(.resume) { gap: 4px; }
+  .resume { color: var(--mint); background: var(--mint-soft); height: 24px; }
+  .mixer-name { margin-right: 6px; }
+  #muteAll.active { color: var(--coral-ink); background: var(--coral-soft); }
   [hidden], .hidden { display: none !important; }
 </style>
 </head>
@@ -819,20 +861,24 @@
 
 <!-- Standalone Preview Controls (stripped/hidden inside real WebView2) -->
 <div class="demo-switcher" id="demoSwitcher">
-  <button class="demo-chip" data-scene="lobby">로비 (고정 스쿼드)</button>
-  <button class="demo-chip" data-scene="waiting">대기실</button>
-  <button class="demo-chip" data-scene="solo-live">내 화면 (솔로)</button>
+  <button class="demo-chip" data-scene="split">2인 분할</button>
   <button class="demo-chip active" data-scene="live">3인 라이브</button>
-  <button class="demo-chip" data-scene="source">창 선택 썸네일</button>
+  <button class="demo-chip" data-scene="quad">4분할 (2×2)</button>
+  <button class="demo-chip" data-scene="spotlight">스포트라이트</button>
+  <button class="demo-chip" data-scene="solo-live">내 화면 (솔로)</button>
+  <button class="demo-chip" data-scene="lobby">로비</button>
+  <button class="demo-chip" data-scene="waiting">대기실</button>
+  <button class="demo-chip" data-scene="source">창 선택</button>
+  <button class="demo-chip" data-scene="view">보기 설정</button>
   <button class="demo-chip" data-scene="mixer">믹서</button>
-  <button class="demo-chip" data-scene="pip">미니 PIP (F10)</button>
-  <span class="demo-hint">영상 위 우클릭 → 전술 핑 테스트</span>
+  <button class="demo-chip" data-scene="pip">미니 PIP</button>
 </div>
 
 <div class="app-shell" id="appShell">
   <!-- Titlebar -->
   <header class="titlebar" id="titlebar">
     <div class="tb-left" id="tbLeft"></div>
+    <nav class="switcher" id="peerSwitcher" aria-label="화면 전환" hidden></nav>
     <div class="tb-right">
       <div class="tb-actions" id="tbActions"></div>
       <div class="win-controls">
@@ -853,13 +899,11 @@
   <main class="workspace" id="workspace">
     <div class="ambient-glow" id="ambientGlow"></div>
     <div class="error-banner" id="errorBanner" title="클릭하여 닫기"></div>
-    <div class="ping-toast glass" id="pingToast" role="status" hidden></div>
     <div id="stageRoot" style="display:flex;flex:1;min-height:0;width:100%;position:relative;z-index:1;"></div>
 
     <!-- Self-Preview Floating Mini Card -->
     <div class="self-preview" id="selfPreview" hidden>
       <canvas id="selfCanvas" width="320" height="180"></canvas>
-      <div class="ping-layer"></div>
       <div class="self-badge"><span class="dot coral pulse"></span><span>내 화면</span></div>
     </div>
 
@@ -954,7 +998,15 @@
     gameAudio: true,
     selfPreview: true,
     copied: false,
-    dockMode: "share", // share | source | quality | mixer
+    dockMode: "share",
+    viewLayout: "auto",
+    splitDirection: "auto",
+    videoFit: "Contain",
+    splitRatio: 0.5,
+    spotlightRatio: 0.74,
+    minimalHud: false,
+    includeSelfInGrid: false,
+    selectedWindowTitle: "",
     focusedPeerId: null,
     pipMode: false,
     pipPeerId: null,
@@ -1074,12 +1126,9 @@
   let tiles = new Map();
   let tracks = new Map();
   let activeSliderPeerId = null;
+  const gainPendingUntil = new Map();
+  const SELF = { id: "__self__", name: "나" };
   let lastSelectSourceRequest = 0;
-
-  function escHtml(s) {
-    return String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
-      .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
-  }
 
   // Only parse markup for new nodes. Keep even the text nodes stable on telemetry ticks.
   function element(markup) {
@@ -1099,6 +1148,7 @@
     const keys = new Set(items.map(item => String(item.id)));
     const rows = new Map();
     for (const child of Array.from(parent.children)) {
+      if (child.classList.contains("split-gutter")) continue;
       if (keys.has(child.dataset.key)) rows.set(child.dataset.key, child);
       else child.remove();
     }
@@ -1145,50 +1195,6 @@
     }
   }
 
-  let lastPingAt = -Infinity;
-  let toastTimer;
-  const markers = new Map();
-
-  function sendPing(peerId, nx, ny) {
-    const now = performance.now();
-    if (now - lastPingAt < 250) return;
-    lastPingAt = now;
-    displayPing(peerId, nx, ny, state.nickname || "나");
-    postAction("ping", { peerId, nx, ny });
-  }
-
-  function removeMarker(marker) {
-    clearTimeout(markers.get(marker));
-    markers.delete(marker);
-    marker.remove();
-  }
-
-  function displayPing(peerId, nx, ny, author) {
-    if (state.mode !== "room" || !Number.isFinite(nx) || !Number.isFinite(ny)) return;
-    const self = peerId === state.selfId;
-    const tile = self ? (preview.hidden ? root.querySelector(".self-stage") : preview) : tiles.get(peerId);
-    if (self && !tile) {
-      const toast = byId("pingToast");
-      toast.textContent = `${author}님이 내 화면을 핑했습니다`;
-      toast.hidden = false;
-      clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => { toast.hidden = true; }, 2500);
-      return;
-    }
-    const layer = tile?.querySelector(".ping-layer");
-    if (!layer) return;
-    if (markers.size >= 8) removeMarker(markers.keys().next().value);
-    const marker = element(`
-      <div class="ping-marker">
-        <div class="ping-ring"></div><div class="ping-dot"></div><div class="ping-tag">${escHtml(author)}</div>
-      </div>
-    `);
-    marker.style.left = `${Math.max(0, Math.min(1, nx)) * 100}%`;
-    marker.style.top = `${Math.max(0, Math.min(1, ny)) * 100}%`;
-    layer.appendChild(marker);
-    markers.set(marker, setTimeout(() => removeMarker(marker), 2500));
-  }
-
   let copyTimer;
   function copyInvite() {
     if (isNative) return postAction("copyInvite");
@@ -1199,6 +1205,7 @@
   }
 
   function togglePip(enabled) {
+    if (!enabled) state.pipPeerId = null;
     if (isNative) return postAction("togglePip", { enabled });
     state.pipMode = enabled;
     render();
@@ -1213,7 +1220,63 @@
     render();
   }
 
+  function switchableScreens() {
+    const screens = eligiblePeers();
+    // Remote PIP suspends local preview when no one is receiving our video.
+    if (state.live && (!state.pipMode || (state.selfPreview && !screens.length))) screens.push(SELF);
+    return screens;
+  }
+
+  function focusScreen(id) {
+    if (state.pipMode) {
+      if (id === null) return togglePip(false);
+      state.pipPeerId = id;
+      render();
+      return;
+    }
+    if (state.focusedPeerId === id) return;
+    state.focusedPeerId = id;
+    if (id === null) postAction("clearFocus");
+    else postAction("toggleFocus", { peerId: id });
+    render();
+  }
+
+  function cycleScreen(step, includeGrid) {
+    const screens = switchableScreens();
+    const ids = screens.map(p => p.id);
+    if (!ids.length) return;
+    if (includeGrid) ids.unshift(null);
+    const current = state.pipMode ? effectivePipPeerId(screens) : state.focusedPeerId;
+    const index = ids.indexOf(current);
+    const next = index < 0 ? (step > 0 ? 0 : ids.length - 1) : (index + step + ids.length) % ids.length;
+    focusScreen(ids[next]);
+  }
+
+  function renderSwitcher() {
+    const bar = byId("peerSwitcher");
+    bar.hidden = state.mode !== "room" || !(state.live || state.peers.length);
+    if (bar.hidden) return;
+    const choices = [{ id: "", name: "전체 보기" }, ...switchableScreens()];
+    syncRows(bar, choices, ({ id }) => {
+      const icon = id ? `<span class="dot ${id === SELF.id ? "coral" : "mint"}"></span>` : ICONS.grid;
+      const button = element(`<button>${icon}<span></span></button>`);
+      button.onclick = () => focusScreen(id || null);
+      return button;
+    }, (button, peer) => {
+      setText(button.lastElementChild, peer.name);
+      button.setAttribute("aria-pressed", String(state.focusedPeerId === (peer.id || null)));
+      button.title = `${peer.name} (${choices.indexOf(peer)})`;
+    });
+  }
+
+  byId("peerSwitcher").addEventListener("wheel", e => {
+    e.preventDefault();
+    const delta = e.deltaY || e.deltaX;
+    if (delta) cycleScreen(Math.sign(delta), true);
+  }, { passive: false });
+
   function renderTitlebar() {
+    renderSwitcher();
     const left = byId("tbLeft");
     const actions = byId("tbActions");
     if (!left.firstChild) {
@@ -1226,8 +1289,8 @@
       );
       actions.append(
         element(`<button class="ghost-btn icon-only" id="btnPip" title="항상 위 미니 PIP (F10)">${ICONS.pip}</button>`),
-        element(`<button class="ghost-btn" id="btnCopy">${ICONS.copy}${ICONS.check}<span></span></button>`),
-        element(`<button class="ghost-btn danger" id="btnLeave">${ICONS.leave}<span>나가기</span></button>`)
+        element(`<button class="ghost-btn" id="btnCopy" title="초대 복사">${ICONS.copy}${ICONS.check}<span></span></button>`),
+        element(`<button class="ghost-btn danger" id="btnLeave" title="나가기">${ICONS.leave}<span>나가기</span></button>`)
       );
       byId("btnPip").onclick = () => togglePip(true);
       byId("btnCopy").onclick = copyInvite;
@@ -1393,18 +1456,24 @@
               <div class="waiting-title"></div>
               <div class="waiting-sub" id="shareHint">창을 고르거나 <span class="kbd">F9</span> 키로 바로 공유를 시작하세요</div>
               <div class="waiting-sub" id="previewHint">내 화면 미리보기가 꺼져 있습니다 · 하단 눈 아이콘으로 켤 수 있어요</div>
+              <button class="btn-primary" id="resumeAll">모두 다시 보기</button>
               <button class="ghost-btn" id="enablePreview">${ICONS.eye} 미리보기 켜기</button>
             </div>
           </div>
         </div>
       `));
       byId("enablePreview").onclick = toggleSelfPreview;
+      byId("resumeAll").onclick = () => {
+        state.peers.filter(p => p.videoLive && p.paused).forEach(p => togglePeerPause(p.id));
+      };
     }
-    const previewOff = state.live && !state.selfPreview;
-    setText(root.querySelector(".waiting-title"), previewOff ? "내 화면을 공유하는 중입니다" : "공유 중인 화면이 없습니다");
-    byId("shareHint").hidden = previewOff;
+    const paused = state.peers.some(p => p.videoLive && p.paused);
+    const previewOff = state.live && !state.selfPreview && !paused;
+    byId("resumeAll").hidden = !paused;
+    setText(root.querySelector(".waiting-title"), paused ? "모든 팀원 화면이 일시정지됨" : previewOff ? "내 화면을 공유하는 중입니다" : "공유 중인 화면이 없습니다");
+    byId("shareHint").hidden = previewOff || paused;
     byId("previewHint").hidden = byId("enablePreview").hidden = !previewOff;
-    const key = JSON.stringify([state.nickname, state.peers.map(p => [p.id, p.name])]);
+    const key = JSON.stringify([state.nickname, state.peers.map(p => [p.id, p.name, p.paused, p.videoLive])]);
     const grid = root.querySelector(".seat-grid");
     if (key !== seatKey) {
       seatKey = key;
@@ -1420,6 +1489,11 @@
         setText(card.querySelector(".seat-avatar"), initial(seat.name));
         setText(card.querySelector(".seat-name"), seat.name);
         if (index) waitingSlots.set(seat.id, card.querySelector(".wait-slot-rtt"));
+        if (seat.paused && seat.videoLive) {
+          const resume = element('<button class="ghost-btn resume">다시 보기</button>');
+          resume.onclick = () => togglePeerPause(seat.id);
+          card.append(resume);
+        }
         return card;
       });
       while (cards.length < 4) {
@@ -1462,8 +1536,16 @@
   }
 
   function toggleFocus(peerId) {
-    if (isNative) return postAction("toggleFocus", { peerId });
-    state.focusedPeerId = state.focusedPeerId === peerId ? null : peerId;
+    focusScreen(!state.pipMode && state.focusedPeerId === peerId ? null : peerId);
+  }
+
+  function toggleMuteAll() {
+    const mute = state.peers.some(p => !p.muted);
+    for (const peer of state.peers) {
+      if (peer.muted === mute) continue;
+      peer.muted = mute;
+      postAction("mute", { peerId: peer.id });
+    }
     render();
   }
 
@@ -1476,7 +1558,7 @@
   function syncVolume(row, peer) {
     if (!row) return;
     const slider = row.querySelector(".vol-range");
-    if (slider !== document.activeElement && activeSliderPeerId !== peer.id && Number(slider.value) !== peer.volume) {
+    if (Number(slider.value) !== peer.volume) {
       slider.value = peer.volume;
     }
     styleRange(slider, peer.muted);
@@ -1488,6 +1570,7 @@
     const peer = state.peers.find(p => p.id === peerId);
     pct = Math.max(0, Math.min(150, Math.round(pct)));
     if (!peer || !Number.isFinite(pct) || peer.volume === pct) return;
+    gainPendingUntil.set(peerId, Date.now() + 350);
     peer.volume = pct;
     syncVolume(tiles.get(peerId), peer);
     syncVolume(tracks.get(peerId), peer);
@@ -1499,6 +1582,7 @@
     const peer = state.peers.find(p => p.id === activeSliderPeerId);
     activeSliderPeerId = null;
     if (!peer) return;
+    gainPendingUntil.set(peer.id, Date.now() + 350);
     syncVolume(tiles.get(peer.id), peer);
     syncVolume(tracks.get(peer.id), peer);
   }
@@ -1532,7 +1616,18 @@
     syncVolume(row, peer);
   }
 
+  function bindTile(tile, peerId) {
+    const onVideo = e => !state.pipMode && !e.target.closest(".tile-hud, .peer-pill, .self-stage-actions, button, input");
+    tile.onclick = e => {
+      if (onVideo(e) && state.focusedPeerId !== peerId) focusScreen(peerId);
+    };
+    tile.ondblclick = e => {
+      if (onVideo(e) && state.focusedPeerId === peerId) focusScreen(null);
+    };
+  }
+
   function createTile(peer) {
+    if (peer.id === SELF.id) return createSelfTile();
     const peerId = peer.id;
     const tile = element(`
       <div class="tile">
@@ -1552,8 +1647,6 @@
           <button class="mini-icon-btn" data-pause>${ICONS.pause}${ICONS.play}</button>
           <button class="mini-icon-btn" data-focus>${ICONS.expand}${ICONS.grid}</button>
         </div>
-        <div class="ping-hint">우클릭으로 전술 핑</div>
-        <div class="ping-layer"></div>
       </div>
     `);
     tile.dataset.peerId = peerId;
@@ -1565,19 +1658,7 @@
     focus.dataset.focus = peerId;
     focus.onclick = () => toggleFocus(peerId);
     bindPeerControls(tile, peerId);
-    const pingAt = e => {
-      const r = tile.getBoundingClientRect();
-      if (r.width && r.height) sendPing(peerId, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
-    };
-    tile.oncontextmenu = e => {
-      e.preventDefault();
-      if (!e.target.closest(".tile-hud, .peer-pill")) pingAt(e);
-    };
-    tile.onclick = e => {
-      if (e.target.closest(".tile-hud, .peer-pill")) return;
-      if (e.altKey) pingAt(e);
-      else if (!state.pipMode) toggleFocus(peerId);
-    };
+    bindTile(tile, peerId);
     return tile;
   }
 
@@ -1591,49 +1672,130 @@
     return eligible[0]?.id ?? null;
   }
 
-  function renderSelfStage(grid) {
-    if (!grid.querySelector(".self-stage")) {
-      tiles.clear();
-      grid.replaceChildren(element(`
-        <div class="tile self-stage pip-active" data-peer-id="__self__">
-          ${isNative ? "" : '<canvas class="demo-feed" width="1280" height="720"></canvas>'}
-          <div class="peer-pill">
-            <span class="dot coral pulse"></span><span>내 화면 · 공유 중</span><span class="peer-res"></span>
-          </div>
-          <div class="self-stage-actions glass">
-            <span></span><button class="ghost-btn"></button>
-          </div>
-          <div class="ping-layer"></div>
+  function createSelfTile() {
+    const tile = element(`
+      <div class="tile self-stage" data-peer-id="__self__">
+        ${isNative ? "" : '<canvas class="demo-feed" width="1280" height="720"></canvas>'}
+        <div class="peer-pill">
+          <span class="dot coral pulse"></span><span>내 화면 · 공유 중</span><span class="peer-res"></span>
         </div>
-      `));
-      grid.querySelector(".self-stage-actions button").onclick = copyInvite;
+        <button class="btn-primary enable-preview" hidden>미리보기 켜기</button>
+        <div class="self-stage-actions glass">
+          <span></span><button class="ghost-btn"></button>
+        </div>
+      </div>
+    `);
+    tile.querySelector(".enable-preview").onclick = toggleSelfPreview;
+    tile.querySelector(".self-stage-actions button").onclick = copyInvite;
+    bindTile(tile, SELF.id);
+    return tile;
+  }
+
+  let drag = null;
+
+  function applyRatio(grid, key) {
+    const ratio = state[key];
+    if (key === "spotlightRatio") byId("workspace").style.setProperty("--sidebar", String(1 - ratio));
+    grid.style.setProperty("--main", `${ratio}fr`);
+    grid.style.setProperty("--rest", `${1 - ratio}fr`);
+    const gutter = grid.querySelector(".split-gutter");
+    gutter.setAttribute("aria-valuenow", Math.round(ratio * 100));
+    scheduleReportTileRects();
+  }
+
+  function createGutter(grid, vertical, spotlight) {
+    const key = spotlight ? "spotlightRatio" : "splitRatio";
+    const [min, max, reset] = spotlight ? [0.55, 0.82, 0.74] : [0.35, 0.65, 0.5];
+    const clamp = n => Math.max(min, Math.min(max, n));
+    const gutter = element(`<div class="split-gutter" role="separator" tabindex="0"
+      aria-label="분할 비율" aria-orientation="${vertical ? "horizontal" : "vertical"}"
+      aria-valuemin="${Math.round(100 * min)}" aria-valuemax="${Math.round(100 * max)}" title="드래그로 조절 · 더블클릭으로 초기화"></div>`);
+    gutter.onpointerdown = e => {
+      if (e.button !== 0 || drag) return;
+      e.preventDefault();
+      const bounds = grid.getBoundingClientRect();
+      const size = (vertical ? bounds.height : bounds.width) - 6;
+      if (size <= 0) return;
+      drag = { key, size, bounds, id: e.pointerId, gutter };
+      gutter.setPointerCapture?.(e.pointerId);
+    };
+    gutter.onpointermove = e => {
+      if (drag?.gutter !== gutter || drag.id !== e.pointerId) return;
+      const pos = vertical ? e.clientY - drag.bounds.top : e.clientX - drag.bounds.left;
+      state[key] = clamp((pos - 3) / drag.size);
+      applyRatio(grid, key);
+    };
+    gutter.onlostpointercapture = gutter.onpointerup = gutter.onpointercancel = () => {
+      if (drag?.gutter !== gutter) return;
+      drag = null;
+      postAction("setViewPrefs", { [key]: state[key] });
+    };
+    gutter.ondblclick = () => setViewPrefs({ [key]: reset });
+    gutter.onkeydown = e => {
+      if (!["ArrowUp", "ArrowLeft", "ArrowDown", "ArrowRight"].includes(e.key)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const step = ["ArrowUp", "ArrowLeft"].includes(e.key) ? -0.01 : 0.01;
+      setViewPrefs({ [key]: clamp(state[key] + step) });
+    };
+    return gutter;
+  }
+
+  function layoutGrid() {
+    const grid = root.querySelector(".tile-grid");
+    if (!grid) return;
+    const bounds = grid.getBoundingClientRect();
+    const aspect = bounds.height ? bounds.width / bounds.height : window.innerWidth / window.innerHeight;
+    const count = tiles.size;
+    let layout = "quad";
+    if (count === 1) layout = "single";
+    else if (state.viewLayout === "spotlight") layout = "spotlight";
+    else if (count === 2) {
+      layout = state.viewLayout === "quad" ? "pair" : state.splitDirection;
+      if (layout === "auto") layout = aspect >= 1.25 ? "horizontal" : "vertical";
+    } else if (count === 3) {
+      layout = state.viewLayout === "auto" && aspect < 0.95 ? "stack" : "trio";
     }
-    const actions = grid.querySelector(".self-stage-actions");
-    setText(actions.querySelector("span"), `스쿼드 ${1 + state.peers.length}/4`);
-    const copy = actions.querySelector("button");
-    copy.classList.toggle("copied", state.copied);
-    setText(copy, state.copied ? "복사됨" : "초대 복사");
+    const spotlight = layout === "spotlight";
+    const split = spotlight || layout === "horizontal" || layout === "vertical";
+    if (grid.dataset.layout !== layout) {
+      if (drag?.gutter.parentNode === grid) drag = null;
+      grid.querySelector(".split-gutter")?.remove();
+      grid.dataset.layout = layout;
+      if (split) grid.append(createGutter(grid, layout === "vertical", spotlight));
+    }
+    grid.className = `tile-grid count-${count} ${layout}`;
+    grid.style.setProperty("--rows", String(spotlight ? count - 1 : 1));
+    if (split) applyRatio(grid, spotlight ? "spotlightRatio" : "splitRatio");
   }
 
   function renderStage(visiblePeers) {
     let grid = root.querySelector(".tile-grid");
     if (!grid) {
       waitingSlots.clear();
-      root.replaceChildren(element(`<div class="stage"><div class="tile-grid"></div></div>`));
+      root.replaceChildren(element('<div class="stage"><div class="tile-grid"></div></div>'));
       grid = root.querySelector(".tile-grid");
     }
-    const gridClass = `tile-grid count-${visiblePeers.length || 1}`;
-    if (grid.className !== gridClass) grid.className = gridClass;
-    if (!visiblePeers.length) return renderSelfStage(grid);
     tiles = syncRows(grid, visiblePeers, createTile, (tile, peer) => {
       const isFocused = peer.id === state.focusedPeerId;
       tile.classList.toggle("pip-active", state.pipMode);
       tile.classList.toggle("focused", isFocused);
-      tile.querySelector("[data-focus]").title = isFocused ? "분할 보기" : "단독 확대";
+      if (peer.id === SELF.id) {
+        tile.querySelector(".enable-preview").hidden = state.selfPreview;
+        if (!isNative) tile.querySelector("canvas").hidden = !state.selfPreview;
+        const actions = tile.querySelector(".self-stage-actions");
+        setText(actions.querySelector("span"), `스쿼드 ${1 + state.peers.length}/4`);
+        const copy = actions.querySelector("button");
+        copy.classList.toggle("copied", state.copied);
+        setText(copy, state.copied ? "복사됨" : "초대 복사");
+        return;
+      }
+      tile.querySelector("[data-focus]").title = isFocused ? "전체 보기" : "화면 선택";
       setText(tile.querySelector(".peer-name"), peer.name);
       syncPeerControls(tile, peer);
     });
-    visiblePeers.forEach(renderPeerStats);
+    visiblePeers.filter(p => p.id !== SELF.id).forEach(renderPeerStats);
+    layoutGrid();
   }
 
   function createTrack({ id }) {
@@ -1687,10 +1849,12 @@
             ${ICONS.speakerOn}${ICONS.speakerOff}<span>게임음</span>
           </button>
           <button class="dock-btn" id="dockPreview" title="내 화면 프리뷰">${ICONS.eye}</button>
+          <button class="dock-btn" id="dockView" aria-expanded="false">${ICONS.grid}<span>보기</span></button>
           <button class="dock-btn" id="dockMixer">${ICONS.mixer}<span>믹서</span></button>
         </div>
       `),
       element(`<div class="mixer-tracks"></div>`),
+      element(`<button class="dock-btn" id="muteAll" title="전체 음소거 (M)"></button>`),
       element(`<button class="dock-btn" id="dockCloseMixer">닫기</button>`)
     );
     byId("dockShare").onclick = toggleShare;
@@ -1705,6 +1869,8 @@
       renderDock();
     };
     byId("dockPreview").onclick = toggleSelfPreview;
+    byId("dockView").onclick = () => setDockMode(state.dockMode === "view" ? "share" : "view");
+    byId("muteAll").onclick = toggleMuteAll;
     byId("dockMixer").onclick = () => setDockMode("mixer");
     byId("dockCloseMixer").onclick = () => setDockMode("share");
   }
@@ -1819,6 +1985,43 @@
     });
   }
 
+  function setViewPrefs(prefs) {
+    Object.assign(state, prefs);
+    postAction("setViewPrefs", prefs);
+    render();
+  }
+
+  function renderViewPicker(pop) {
+    if (!pop.querySelector(".view-picker")) {
+      const choices = [
+        ["viewLayout", "레이아웃", [["auto", "자동"], ["quad", "4분할"], ["spotlight", "스포트라이트"]]],
+        ["splitDirection", "2인 분할 방향", [["auto", "자동"], ["horizontal", "좌우"], ["vertical", "상하"]]],
+        ["videoFit", "화면 비율", [["Contain", "원본 맞춤"], ["Cover", "칸 채우기"]]],
+      ];
+      pop.replaceChildren(element(`
+        <div class="popover glass view-picker">
+          ${choices.map(([key, title, options]) => `
+            <div class="view-row"><span>${title}</span>
+              <div class="segmented" role="group" aria-label="${title}">
+                ${options.map(([value, label]) => `<button data-pref="${key}" value="${value}">${label}</button>`).join("")}
+              </div>
+            </div>`).join("")}
+          <button class="view-toggle" role="switch" data-pref="includeSelfInGrid">그리드에 내 화면 포함</button>
+          <button class="view-toggle" role="switch" data-pref="minimalHud">HUD 최소화 (H)</button>
+          <div class="view-help">1~4 전환 · 0/Esc 전체 · M 전체 음소거 · 경계선 드래그 비율 조절</div>
+        </div>`));
+      pop.querySelectorAll("[data-pref]").forEach(button => {
+        const key = button.dataset.pref;
+        button.onclick = () => setViewPrefs({ [key]: button.value || !state[key] });
+      });
+    }
+    pop.querySelectorAll("[data-pref]").forEach(button => {
+      const current = state[button.dataset.pref];
+      if (button.value) button.setAttribute("aria-pressed", String(current === button.value));
+      else button.setAttribute("aria-checked", String(current));
+    });
+  }
+
   function renderDock() {
     const room = state.mode === "room";
     const dock = byId("dockBar");
@@ -1843,6 +2046,13 @@
     dock.classList.toggle("mixer-open", mixer);
     byId("dockControls").hidden = mixer;
     byId("dockCloseMixer").hidden = !mixer;
+    const muteAll = byId("muteAll");
+    muteAll.hidden = !mixer;
+    muteAll.disabled = !state.peers.length;
+    const muted = !muteAll.disabled && state.peers.every(p => p.muted);
+    muteAll.classList.toggle("active", muted);
+    muteAll.setAttribute("aria-pressed", String(muted));
+    setText(muteAll, muted ? "전체 해제 (M)" : "전체 음소거 (M)");
     const trackList = dock.querySelector(".mixer-tracks");
     trackList.hidden = !mixer;
     if (mixer) {
@@ -1852,16 +2062,19 @@
       });
     } else {
       const selWin = state.windows.find(w => w.id === state.selectedWindowId) || null;
-      const sourceLabel = selWin ? selWin.title : "창 선택";
+      const sourceLabel = selWin?.title || state.selectedWindowTitle || "창 선택";
       setText(dock.querySelector(".source-name"), sourceLabel);
       setText(byId("dockQuality").querySelector("span"), currentPreset().label);
       byId("dockSource").classList.toggle("active", state.dockMode === "source");
       byId("dockQuality").classList.toggle("active", state.dockMode === "quality");
+      byId("dockView").classList.toggle("active", state.dockMode === "view");
+      byId("dockView").setAttribute("aria-expanded", String(state.dockMode === "view"));
       byId("dockAudio").classList.toggle("mint", state.gameAudio);
       byId("dockPreview").classList.toggle("active", state.selfPreview && state.live);
     }
     if (state.dockMode === "source") renderSourcePicker(pop);
     else if (state.dockMode === "quality") renderQualityPicker(pop);
+    else if (state.dockMode === "view") renderViewPicker(pop);
     else if (pop.firstChild) pop.replaceChildren();
   }
 
@@ -1885,19 +2098,25 @@
     const range = byId("pipOpRange");
     if (Number(range.value) !== state.pipOpacity) range.value = state.pipOpacity;
     const shell = byId("appShell");
-    const dim = state.pipMode && (!isNative || shell.classList.contains("video-active"));
-    shell.style.opacity = dim ? (state.pipOpacity / 100).toFixed(2) : "1";
+    // Keep text and controls readable over bright video at the lowest HUD opacity.
+    shell.style.setProperty("--pip-opacity", (state.pipOpacity / 100).toFixed(2));
     styleRange(range, false);
     setText(byId("pipOpLabel"), `${state.pipOpacity}%`);
   }
 
+  let lastReportedPipPeer;
   function renderPip(eligible, activeId) {
-    byId("appShell").classList.toggle("pip-mode", state.pipMode);
+    if (!state.pipMode || state.mode !== "room") {
+      lastReportedPipPeer = undefined;
+    } else if (activeId !== lastReportedPipPeer) {
+      lastReportedPipPeer = activeId;
+      postAction("setPipPeer", { peerId: activeId });
+    }
     renderOpacity();
     syncRows(byId("pipPeers"), eligible, ({ id }) => {
       const button = element(`<button class="pip-peer-btn"></button>`);
       button.dataset.pipPeer = id;
-      button.onclick = () => { state.pipPeerId = id; render(); };
+      button.onclick = () => focusScreen(id);
       return button;
     }, (button, peer) => {
       button.classList.toggle("active", peer.id === activeId);
@@ -1958,44 +2177,68 @@
   function render() {
     const inRoom = state.mode === "room";
     const eligible = inRoom ? eligiblePeers() : [];
-    const target = state.pipMode ? effectivePipPeerId(eligible) : state.focusedPeerId;
-    const focused = eligible.find(p => p.id === target);
-    const visiblePeers = focused ? [focused] : eligible;
-    const showSelf = state.live && state.selfPreview;
-    const hasActiveVideo = inRoom && (visiblePeers.length > 0 || showSelf);
-    byId("appShell").classList.toggle("video-active", hasActiveVideo);
+    const screens = inRoom ? switchableScreens() : [];
+    if (!state.pipMode && !screens.some(p => p.id === state.focusedPeerId)) state.focusedPeerId = null;
+    if (!screens.some(p => p.id === state.pipPeerId)) state.pipPeerId = null;
+    const target = state.pipMode ? effectivePipPeerId(screens) : state.focusedPeerId;
+    const focused = screens.find(p => p.id === target);
+    const showSelf = inRoom && state.live && state.selfPreview;
+    const paused = state.peers.some(p => p.videoLive && p.paused);
+    let items = [...eligible];
+    const includeSelf = items.length ? state.includeSelfInGrid : !paused;
+    if (focused === SELF || (showSelf && includeSelf)) {
+      items.push(SELF);
+    }
+    if (focused) {
+      items = state.pipMode || state.viewLayout !== "spotlight"
+        ? [focused] : [focused, ...items.filter(p => p.id !== focused.id)];
+    }
+    const hasActiveVideo = items.length > 0;
+    const shell = byId("appShell");
+    shell.classList.toggle("maximized", state.isMaximized);
+    shell.classList.toggle("pip-mode", state.pipMode);
+    shell.classList.toggle("minimal-hud", state.minimalHud);
+    shell.classList.toggle("cover", state.videoFit === "Cover");
+    shell.classList.toggle("video-active", hasActiveVideo);
     byId("ambientGlow").hidden = hasActiveVideo;
-    preview.hidden = !(visiblePeers.length && showSelf && !state.pipMode);
+    preview.hidden = !hasActiveVideo || !showSelf || state.pipMode || items.includes(SELF) || state.includeSelfInGrid;
     if (hasActiveVideo) {
-      renderStage(visiblePeers);
+      renderStage(items);
       if (showSelf && !isNative) paintSelfPreview();
     } else if (inRoom) {
       renderWaiting();
     } else {
       state.pipPeerId = null;
       activeSliderPeerId = null;
+      gainPendingUntil.clear();
       tiles.clear();
       waitingSlots.clear();
-      byId("pingToast").hidden = true;
-      markers.forEach((timer, marker) => removeMarker(marker));
       renderLobby();
     }
+    if (drag && !drag.gutter.isConnected) drag = null;
     renderTitlebar();
     renderError();
     setDockMode(state.dockMode);
-    renderPip(eligible, target);
+    renderPip(screens, target);
     scheduleReportTileRects();
   }
 
   function update(patch) {
-    // Gain changes don't cause a Rust push. Keep the local value during an in-flight drag.
-    const dragging = activeSliderPeerId && state.peers.find(p => p.id === activeSliderPeerId);
-    Object.assign(state, patch);
-    if (dragging) {
-      const peer = state.peers.find(p => p.id === activeSliderPeerId);
-      if (peer) peer.volume = dragging.volume;
-      else activeSliderPeerId = null;
+    if (patch.peers) {
+      const now = Date.now();
+      for (const peer of patch.peers) {
+        if (activeSliderPeerId === peer.id || gainPendingUntil.get(peer.id) > now) {
+          const previous = state.peers.find(p => p.id === peer.id);
+          if (previous) peer.volume = previous.volume;
+        } else gainPendingUntil.delete(peer.id);
+      }
+      const ids = new Set(patch.peers.map(p => p.id));
+      if (!ids.has(activeSliderPeerId)) activeSliderPeerId = null;
+      for (const id of gainPendingUntil.keys()) if (!ids.has(id)) gainPendingUntil.delete(id);
     }
+    if (drag) delete patch[drag.key];
+    Object.assign(state, patch);
+    if (patch.pipMode === false) state.pipPeerId = null;
     if (patch.windows) {
       const ids = new Set(state.windows.map(w => String(w.id)));
       for (const id of Object.keys(thumbCache)) {
@@ -2019,7 +2262,7 @@
     btn.onclick = () => postAction(btn.dataset.action);
   });
   document.getElementById("titlebar").addEventListener("mousedown", e => {
-    if (e.button !== 0 || e.detail >= 2 || e.target.closest("button, input")) return;
+    if (e.button !== 0 || e.detail >= 2 || e.target.closest("button, input, .switcher")) return;
     if (!state.isMaximized) return postAction("dragWindow");
     const { clientX: startX, clientY: startY } = e;
     const drag = new AbortController();
@@ -2034,7 +2277,7 @@
     }, options);
   });
   document.getElementById("titlebar").addEventListener("dblclick", e => {
-    if (e.target.closest("button, input")) return;
+    if (e.target.closest("button, input, .switcher")) return;
     postAction("maximize");
   });
   document.getElementById("pipBar").addEventListener("mousedown", e => {
@@ -2046,14 +2289,19 @@
       if (e.button === 0) postAction("dragResize", { dir: el.dataset.resize });
     });
   });
-  if (isNative) {
-    window.addEventListener("resize", scheduleReportTileRects);
-    if (typeof ResizeObserver !== "undefined") {
-      const observer = new ResizeObserver(scheduleReportTileRects);
-      observer.observe(root);
-      observer.observe(preview);
-    }
+  function resized() {
+    layoutGrid();
+    scheduleReportTileRects();
   }
+  window.addEventListener("resize", resized);
+  if (typeof ResizeObserver !== "undefined") {
+    const observer = new ResizeObserver(resized);
+    observer.observe(root);
+    observer.observe(preview);
+  }
+  window.addEventListener("pointerdown", e => {
+    if (state.dockMode === "view" && !e.target.closest("#dockAnchor")) setDockMode("share");
+  });
 
   // PIP controls
   byId("pipOpRange").oninput = e => {
@@ -2063,23 +2311,45 @@
   };
   byId("pipExitBtn").onclick = () => togglePip(false);
 
-  // Global keyboard shortcuts
-  window.addEventListener("keydown", e => {
-    if (e.key === "Escape") {
-      if (e.repeat || e.isComposing) return;
-      if (state.pipMode) togglePip(false);
-      else if (state.dockMode !== "share") setDockMode("share");
-      else if (state.focusedPeerId) {
-        if (isNative) postAction("clearFocus");
-        else { state.focusedPeerId = null; render(); }
-      }
-    } else if ((e.key === "F9" || e.key === "F10") && state.mode === "room") {
+  for (const event of ["mousedown", "mouseup", "auxclick"]) {
+    window.addEventListener(event, e => {
+      if (e.button !== 3 || state.mode !== "room") return;
       e.preventDefault();
-      if (!isNative && !e.repeat) {
-        if (e.key === "F9") toggleShare();
+      if (state.focusedPeerId) focusScreen(null);
+    }, true);
+  }
+
+  window.addEventListener("keydown", e => {
+    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey ||
+        e.target.closest?.("input, textarea, select, [contenteditable]")) return;
+    if (e.key === "F11") {
+      e.preventDefault();
+      if (!e.repeat) postAction("maximize");
+      return;
+    }
+    if (state.mode !== "room") return;
+    const key = e.key.toLowerCase();
+    if (e.repeat && !key.startsWith("arrow")) return;
+    if (key === "escape" || key === "0") {
+      if (state.pipMode) togglePip(false);
+      else {
+        if (state.dockMode !== "share") setDockMode("share");
+        focusScreen(null);
+      }
+    } else if (/^[1-4]$/.test(key)) {
+      const screen = switchableScreens()[Number(key) - 1];
+      if (screen) toggleFocus(screen.id);
+    } else if (key === "arrowleft" || key === "arrowright") {
+      cycleScreen(key === "arrowleft" ? -1 : 1, false);
+    } else if (key === "m" || e.code === "KeyM") toggleMuteAll();
+    else if (key === "h" || e.code === "KeyH") setViewPrefs({ minimalHud: !state.minimalHud });
+    else if (key === "f9" || key === "f10") {
+      if (!isNative) {
+        if (key === "f9") toggleShare();
         else togglePip(!state.pipMode);
       }
-    }
+    } else return;
+    e.preventDefault();
   });
 
   // Standalone browser demo scene switcher
@@ -2087,7 +2357,10 @@
     let scene = state.mode;
     if (state.mode === "room") {
       if (state.pipMode) scene = "pip";
-      else if (["source", "mixer"].includes(state.dockMode)) scene = state.dockMode;
+      else if (["source", "mixer", "view"].includes(state.dockMode)) scene = state.dockMode;
+      else if (state.viewLayout === "spotlight") scene = "spotlight";
+      else if (state.includeSelfInGrid && state.live && eligiblePeers().length === 3) scene = "quad";
+      else if (eligiblePeers().length === 2) scene = "split";
       else if (eligiblePeers().length) scene = "live";
       else scene = state.live && state.selfPreview ? "solo-live" : "waiting";
     }
@@ -2101,52 +2374,40 @@
     update,
     updateTelemetry,
     updateThumbs,
-    receivePing(ping) { displayPing(ping.peerId, ping.nx, ping.ny, ping.author); },
+    requestLayout() {
+      lastRectsJson = "";
+      layoutGrid();
+      scheduleReportTileRects();
+    },
   };
   if (isNative) {
     postAction("ready");
     return;
   }
 
-  const demoPeers = state.peers;
+  const demoPeers = state.peers.map(p => ({ ...p }));
   const chips = Array.from(document.querySelectorAll(".demo-chip"));
   chips.forEach(chip => {
     chip.onclick = () => {
-      const s = chip.dataset.scene;
-      state.peers = demoPeers;
-      state.copied = false;
-      state.pipMode = false;
-      state.focusedPeerId = null;
-      if (s === "lobby") {
-        state.mode = "lobby"; state.dockMode = "share";
-      } else if (s === "solo-live") {
-        Object.assign(state, {
-          mode: "room", live: true, selfPreview: true, peers: [], pipMode: false, dockMode: "share",
-        });
-      } else if (s === "waiting") {
-        state.mode = "room"; state.dockMode = "share"; state.live = false;
-        state.peers.forEach(p => { p.videoLive = false; p.paused = false; });
-      } else {
-        state.mode = "room"; state.live = true;
-        state.peers.forEach(p => { p.videoLive = true; p.paused = false; });
-        state.dockMode = s === "source" ? "source" : s === "mixer" ? "mixer" : "share";
-        if (s === "pip") state.pipMode = true;
-      }
+      const scene = chip.dataset.scene;
+      const count = scene === "solo-live" ? 0 : scene === "split" ? 2 : 3;
+      Object.assign(state, {
+        mode: scene === "lobby" ? "lobby" : "room",
+        copied: false, pipMode: scene === "pip", pipPeerId: null, focusedPeerId: null,
+        live: !["waiting", "lobby", "split"].includes(scene), selfPreview: true,
+        peers: demoPeers.slice(0, count).map(p => ({ ...p, videoLive: scene !== "waiting" })),
+        dockMode: ["source", "mixer", "view"].includes(scene) ? scene : "share",
+        viewLayout: ["quad", "spotlight"].includes(scene) ? scene : "auto",
+        includeSelfInGrid: scene === "quad", minimalHud: false,
+        splitDirection: "auto", splitRatio: 0.5, spotlightRatio: 0.74, videoFit: "Contain",
+      });
       render();
-      if (s === "live") {
-        setTimeout(() => displayPing("minsu", 0.62, 0.44, "지훈"), 260);
-      }
     };
   });
-
-  // Optional ?scene=lobby|waiting|solo-live|live|source|mixer|pip for direct preview
   const initScene = new URLSearchParams(location.search).get("scene");
   const chip = chips.find(c => c.dataset.scene === initScene);
   if (chip) chip.click();
-  else {
-    render();
-    setTimeout(() => displayPing("minsu", 0.62, 0.44, "지훈"), 420);
-  }
+  else render();
 })();
 </script>
 </body>

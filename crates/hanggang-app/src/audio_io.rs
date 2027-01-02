@@ -1,9 +1,10 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
 use crate::worker::Worker;
@@ -40,7 +41,11 @@ fn format() -> WaveFormat {
 pub struct GameAudioCapturer(Worker);
 
 impl GameAudioCapturer {
-    pub fn start(target_pid: u32, net_tx: mpsc::Sender<NetCommand>) -> Result<Self> {
+    pub fn start(
+        target_pid: u32,
+        net_tx: mpsc::Sender<NetCommand>,
+        seq: Arc<AtomicU32>,
+    ) -> Result<Self> {
         audio_worker("game-audio", move |stop| {
             // wasapi 0.22 activates synchronously. Never fall back to desktop audio.
             let mut client = AudioClient::new_application_loopback_client(target_pid, true)?;
@@ -50,7 +55,6 @@ impl GameAudioCapturer {
             let capture = client.get_audiocaptureclient()?;
             let mut pending = VecDeque::with_capacity(SAMPLES * 8);
             let mut pcm = [0.0; SAMPLES];
-            let mut seq = 0u32;
             client.start_stream()?;
             while !stop.load(Ordering::Acquire) {
                 match event.wait_for_event(40) {
@@ -71,15 +75,17 @@ impl GameAudioCapturer {
                             *dest = f32::from_le_bytes(*bytes);
                         }
                         pending.drain(..SAMPLES * 4);
-                        let packet = AudioFramePacket {
-                            channels: 2, sample_rate_khz: 48, samples_per_channel: FRAMES as u16, seq,
-                            payload: encode_stereo_i16(&f32_to_i16_interleaved(&pcm)).into(),
-                        };
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        let _ = net_tx.try_send(NetCommand::SendAudioPacket(packet));
-                        seq = seq.wrapping_add(1);
+                        if let Ok(permit) = net_tx.try_reserve() {
+                            let packet = AudioFramePacket {
+                                channels: 2, sample_rate_khz: 48, samples_per_channel: FRAMES as u16,
+                                seq: seq.fetch_add(1, Ordering::Relaxed),
+                                payload: encode_stereo_i16(&f32_to_i16_interleaved(&pcm)).into(),
+                            };
+                            permit.send(NetCommand::SendAudioPacket(packet));
+                        }
                     }
                 }
             }
@@ -95,17 +101,76 @@ impl GameAudioCapturer {
 
 struct PeerAudioTrack {
     queue: VecDeque<f32>,
+    pending: BTreeMap<u32, Vec<f32>>,
+    next: Option<u32>,
+    last_packet: Option<Instant>,
+    gap_since: Option<Instant>,
     muted: bool,
     volume: f32,
 }
 
 impl Default for PeerAudioTrack {
     fn default() -> Self {
-        Self { queue: VecDeque::with_capacity(CAPACITY), muted: false, volume: 0.8 }
+        Self {
+            queue: VecDeque::with_capacity(CAPACITY),
+            pending: BTreeMap::new(),
+            next: None,
+            last_packet: None,
+            gap_since: None,
+            muted: false,
+            volume: 0.8,
+        }
     }
 }
 
 impl PeerAudioTrack {
+    fn reset(&mut self) {
+        self.queue.clear();
+        self.pending.clear();
+        self.next = None;
+        self.last_packet = None;
+        self.gap_since = None;
+    }
+
+    fn receive(&mut self, seq: u32, samples: Vec<f32>) {
+        if self.muted || samples.len() != SAMPLES {
+            return;
+        }
+        let now = Instant::now();
+        let delta = seq.wrapping_sub(self.next.unwrap_or(seq)) as i32;
+        if self.last_packet.is_some_and(|t| now.duration_since(t) > Duration::from_millis(250))
+            || delta > 50 || (seq == 0 && delta < -50)
+        {
+            self.reset();
+        } else if delta < 0 {
+            return;
+        }
+        self.next.get_or_insert(seq);
+        self.last_packet = Some(now);
+        self.pending.entry(seq).or_insert(samples);
+        self.flush(now);
+    }
+
+    fn flush(&mut self, now: Instant) {
+        while let Some(seq) = self.next {
+            if let Some(samples) = self.pending.remove(&seq) {
+                self.push(&samples);
+                self.next = Some(seq.wrapping_add(1));
+                self.gap_since = None;
+            } else if let Some(&first) = self.pending.keys().min_by_key(|n| n.wrapping_sub(seq)) {
+                let since = *self.gap_since.get_or_insert(now);
+                if self.pending.len() < 3 && now.duration_since(since) < Duration::from_millis(25) {
+                    break;
+                }
+                // Conceal one gap, without growing latency for a burst of losses.
+                self.push(&[0.0; SAMPLES]);
+                self.next = Some(first);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn push(&mut self, samples: &[f32]) {
         if self.muted {
             return;
@@ -116,6 +181,9 @@ impl PeerAudioTrack {
     }
 
     fn mix(&mut self, output: &mut [f32]) {
+        if self.gap_since.is_some() {
+            self.flush(Instant::now());
+        }
         let n = self.queue.len().min(output.len());
         for (out, value) in output.iter_mut().zip(self.queue.drain(..n)) {
             *out += value * self.volume;
@@ -150,13 +218,7 @@ impl SquadAudioMixer {
         }
         let samples = i16_to_f32_interleaved(&decode_stereo_i16(&packet.payload, FRAMES));
         if let Ok(mut tracks) = self.tracks.lock() {
-            if let Some(track) = tracks.get_mut(peer_id) {
-                track.push(&samples);
-            } else {
-                let mut track = PeerAudioTrack::default();
-                track.push(&samples);
-                tracks.insert(peer_id.clone(), track);
-            }
+            tracks.entry(peer_id.clone()).or_default().receive(packet.seq, samples);
         }
     }
 
@@ -166,7 +228,7 @@ impl SquadAudioMixer {
             track.volume = volume.clamp(0.0, 1.5);
             track.muted = muted;
             if muted {
-                track.queue.clear();
+                track.reset();
             }
         }
     }
@@ -220,6 +282,49 @@ fn render(stop: &AtomicBool, tracks: Tracks) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reorders_and_drops_duplicates() {
+        let mut track = PeerAudioTrack { volume: 1.0, ..Default::default() };
+        for seq in [100, 102, 102, 101, 101, 103] {
+            track.receive(seq, vec![seq as f32; SAMPLES]);
+        }
+        for seq in 100..=103 {
+            let mut mixed = [0.0; SAMPLES];
+            track.mix(&mut mixed);
+            assert_eq!(mixed, [seq as f32; SAMPLES]);
+        }
+        assert!(track.queue.is_empty() && track.pending.is_empty());
+    }
+
+    #[test]
+    fn wraps_conceals_gap_and_restarts() {
+        let mut track = PeerAudioTrack::default();
+        for seq in [u32::MAX, 1, 2, 3] {
+            track.receive(seq, vec![1.0; SAMPLES]);
+        }
+        assert_eq!(track.queue.len(), SAMPLES * 5);
+        assert_eq!(track.queue[SAMPLES], 0.0);
+        assert_eq!(track.next, Some(4));
+        track.receive(100, vec![1.0; SAMPLES]);
+        assert_eq!(track.queue.len(), SAMPLES);
+        assert_eq!(track.next, Some(101));
+    }
+
+    #[test]
+    fn quiet_gap_expires_without_another_packet() {
+        let mut track = PeerAudioTrack::default();
+        track.receive(10, vec![1.0; SAMPLES]);
+        track.receive(12, vec![2.0; SAMPLES]);
+        track.flush(Instant::now() + Duration::from_millis(26));
+        assert_eq!(track.queue.len(), SAMPLES * 3);
+        assert_eq!(track.queue[SAMPLES], 0.0);
+        assert_eq!(track.queue[2 * SAMPLES], 2.0);
+        track.last_packet = Some(Instant::now() - Duration::from_secs(1));
+        track.receive(0, vec![3.0; SAMPLES]);
+        assert_eq!(track.queue.len(), SAMPLES);
+        assert_eq!(track.next, Some(1));
+    }
 
     #[test]
     fn drops_oldest_blocks_and_drains_at_gain() {

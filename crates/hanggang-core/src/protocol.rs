@@ -53,7 +53,13 @@ pub enum ControlMessage {
         peer_name: String,
         addr: EndpointAddr,
     },
-    Welcome { peers: Vec<PeerDirectoryEntry> },
+    Welcome {
+        peers: Vec<PeerDirectoryEntry>,
+        #[serde(default)]
+        host_name: String,
+        #[serde(default)]
+        squad_name: String,
+    },
     Reject { reason: String },
     PeerJoined(PeerDirectoryEntry),
     PeerLeft { peer_id: PeerId },
@@ -68,7 +74,31 @@ pub enum ControlMessage {
     SetVideoPaused { paused: bool },
     Ping { nonce: u64, sent_ms: u64 },
     Pong { nonce: u64, sent_ms: u64 },
-    TacticalPing { target_peer: PeerId, nx: f32, ny: f32 },
+    /// Wire compatibility with older hanggangview/1 clients; ignored on receipt.
+    #[serde(rename = "TacticalPing")]
+    LegacyIgnored {
+        #[serde(default = "empty_peer_id", alias = "target_peer")]
+        peer_id: PeerId,
+        #[serde(default)]
+        nx: f32,
+        #[serde(default)]
+        ny: f32,
+    },
+}
+
+fn empty_peer_id() -> PeerId {
+    PeerId(String::new())
+}
+
+fn decode_control(json: &[u8]) -> serde_json::Result<ControlMessage> {
+    // Keep normal externally tagged messages on the direct decode path.
+    serde_json::from_slice(json).or_else(|error| {
+        let value: serde_json::Value = serde_json::from_slice(json)?;
+        if value.get("type").and_then(|v| v.as_str()) != Some("TacticalPing") {
+            return Err(error);
+        }
+        serde_json::from_value(serde_json::json!({ "TacticalPing": value }))
+    })
 }
 
 pub async fn write_control<W: AsyncWrite + Unpin>(writer: &mut W, msg: &ControlMessage) -> Result<()> {
@@ -86,7 +116,7 @@ pub async fn read_control<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Contro
     ensure!((1..=MAX_CONTROL_SIZE).contains(&size), "invalid control length");
     let mut json = vec![0; size];
     reader.read_exact(&mut json).await?;
-    Ok(serde_json::from_slice(&json)?)
+    Ok(decode_control(&json)?)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,8 +160,13 @@ impl VideoFramePacket {
         Self::decode_bytes(Bytes::copy_from_slice(buf))
     }
 
-    pub(crate) fn decode_bytes(mut buf: Bytes) -> Result<Self> {
+    fn decode_bytes(buf: Bytes) -> Result<Self> {
         ensure!(buf.len() >= VIDEO_HEADER_SIZE, "truncated video header");
+        Self::decode_parts(&buf[..VIDEO_HEADER_SIZE], buf.slice(VIDEO_HEADER_SIZE..))
+    }
+
+    pub(crate) fn decode_parts(mut buf: &[u8], payload: Bytes) -> Result<Self> {
+        ensure!(buf.len() == VIDEO_HEADER_SIZE, "invalid video header");
         ensure!(buf.get_u8() == b'V', "invalid video magic");
         let flags = buf.get_u8();
         let width = buf.get_u16();
@@ -139,9 +174,8 @@ impl VideoFramePacket {
         let seq = buf.get_u32();
         let timestamp_us = buf.get_u64();
         let size = buf.get_u32() as usize;
-        buf.advance(2);
-        ensure!(size <= MAX_VIDEO_PAYLOAD && buf.len() == size, "invalid video payload length");
-        Ok(Self { flags, width, height, seq, timestamp_us, payload: buf })
+        ensure!(size <= MAX_VIDEO_PAYLOAD && payload.len() == size, "invalid video payload length");
+        Ok(Self { flags, width, height, seq, timestamp_us, payload })
     }
 }
 
@@ -196,6 +230,26 @@ impl AudioFramePacket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_ping_is_ignored() {
+        let json = br#"{"type":"TacticalPing","peer_id":"p1","nx":0.5,"ny":0.5}"#;
+        assert!(matches!(decode_control(json), Ok(ControlMessage::LegacyIgnored { .. })));
+    }
+
+    #[test]
+    fn legacy_external_ping_is_ignored_without_accepting_unknown_controls() {
+        let json = br#"{"TacticalPing":{"target_peer":"p1","nx":0.5,"ny":0.5}}"#;
+        assert!(matches!(decode_control(json), Ok(ControlMessage::LegacyIgnored { .. })));
+        assert!(decode_control(br#"{"type":"Unknown"}"#).is_err());
+    }
+
+    #[test]
+    fn legacy_welcome_uses_ticket_metadata() {
+        let msg: ControlMessage = serde_json::from_str(r#"{"Welcome":{"peers":[]}}"#).unwrap();
+        assert!(matches!(msg, ControlMessage::Welcome { host_name, squad_name, .. }
+            if host_name.is_empty() && squad_name.is_empty()));
+    }
 
     #[test]
     fn ticket_round_trip() {

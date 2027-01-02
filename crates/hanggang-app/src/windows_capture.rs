@@ -1,9 +1,14 @@
-use std::{mem::size_of, path::Path};
+use std::{
+    mem::size_of,
+    path::Path,
+    sync::{atomic::{AtomicBool, Ordering}, Arc},
+};
 
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use windows::{
-    core::{factory, Interface, PWSTR},
+    core::{factory, IInspectable, Interface, PWSTR},
+    Foundation::{EventRegistrationToken, TypedEventHandler},
     Graphics::{
         Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
@@ -246,7 +251,17 @@ pub struct CapturedFrame {
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
+pub enum AcquireOutcome {
+    Frame(CapturedFrame),
+    Empty,
+    Resized,
+    Closed,
+}
+
 pub struct WgcCapturer {
+    item: GraphicsCaptureItem,
+    closed: Arc<AtomicBool>,
+    closed_token: EventRegistrationToken,
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
     winrt: IDirect3DDevice,
@@ -254,7 +269,6 @@ pub struct WgcCapturer {
     context: ID3D11DeviceContext,
     size: SizeInt32,
     copy: Option<ID3D11Texture2D>,
-    pub error: Option<anyhow::Error>,
 }
 
 impl WgcCapturer {
@@ -269,40 +283,44 @@ impl WgcCapturer {
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(true);
         let _ = session.SetIsBorderRequired(false);
+        let closed = Arc::new(AtomicBool::new(false));
+        let flag = closed.clone();
+        let handler = TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+            flag.store(true, Ordering::Release);
+            Ok(())
+        });
+        let closed_token = item.Closed(&handler)?;
         session.StartCapture()?;
         Ok(Self {
             session, pool, winrt, device: device.clone(), context: context.clone(),
-            size, copy: None, error: None,
+            size, copy: None, item, closed, closed_token,
         })
     }
 
-    pub fn try_acquire_frame(&mut self) -> Option<CapturedFrame> {
-        match self.acquire() {
-            Ok(frame) => frame,
-            Err(err) => {
-                self.error = Some(err);
-                None
-            }
+    pub fn acquire(&mut self) -> Result<AcquireOutcome> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(AcquireOutcome::Closed);
         }
-    }
-
-    fn acquire(&mut self) -> Result<Option<CapturedFrame>> {
         // A null WinRT object (empty queue) is projected as Err(S_OK).
         let mut frame = match self.pool.TryGetNextFrame() {
             Ok(frame) => frame,
-            Err(err) if err.code().is_ok() => return Ok(None),
+            Err(err) if err.code().is_ok() => return Ok(AcquireOutcome::Empty),
             Err(err) => return Err(err.into()),
         };
         // The source may run at 144 Hz while we send 30 fps. Prefer the
         // newer of the two pool surfaces, without copying the stale one.
-        if let Ok(latest) = self.pool.TryGetNextFrame() {
-            frame.Close()?;
-            frame = latest;
+        match self.pool.TryGetNextFrame() {
+            Ok(latest) => {
+                frame.Close()?;
+                frame = latest;
+            }
+            Err(err) if !err.code().is_ok() => return Err(err.into()),
+            Err(_) => {}
         }
         let size = frame.ContentSize()?;
         if size.Width <= 0 || size.Height <= 0 {
             frame.Close()?;
-            return Ok(None);
+            return Ok(AcquireOutcome::Empty);
         }
         if size != self.size {
             frame.Close()?;
@@ -310,7 +328,7 @@ impl WgcCapturer {
             self.copy = None;
             self.pool.Recreate(&self.winrt, FORMAT, 2, size)?;
             self.size = size;
-            return Ok(None);
+            return Ok(AcquireOutcome::Resized);
         }
         let (width, height) = (size.Width as u32, size.Height as u32);
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
@@ -331,15 +349,24 @@ impl WgcCapturer {
                 self.device.CreateTexture2D(&desc, None, Some(&mut self.copy))?;
             }
             let texture = self.copy.as_ref().context("WGC texture")?.clone();
-            self.context.CopyResource(&texture, &source);
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            source.GetDesc(&mut src_desc);
+            let region = D3D11_BOX {
+                left: 0, top: 0, front: 0,
+                right: width.min(src_desc.Width), bottom: height.min(src_desc.Height), back: 1,
+            };
+            self.context.CopySubresourceRegion(&texture, 0, 0, 0, 0, &source, 0, Some(&region));
             frame.Close()?;
-            Ok(Some(CapturedFrame { texture, width, height }))
+            Ok(AcquireOutcome::Frame(CapturedFrame {
+                texture, width: region.right, height: region.bottom,
+            }))
         }
     }
 }
 
 impl Drop for WgcCapturer {
     fn drop(&mut self) {
+        let _ = self.item.RemoveClosed(self.closed_token);
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }

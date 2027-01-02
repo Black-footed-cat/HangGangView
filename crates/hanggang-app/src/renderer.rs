@@ -7,6 +7,7 @@ use std::{
     ptr, slice,
 };
 
+use crate::config::VideoFit;
 use anyhow::{Context, Result};
 use hanggang_core::domain::TileRect;
 use windows::{
@@ -34,7 +35,7 @@ struct Vertex { float4 pos: SV_Position; float2 uv: TEXCOORD; };
 Texture2D tex : register(t0);
 Texture2D chroma : register(t1);
 SamplerState linearClamp : register(s0);
-cbuffer TileGeometry : register(b0) { float4 tileSizeRadius; };
+cbuffer TileGeometry : register(b0) { float4 tileSizeRadius; float4 uvScaleOffset; };
 
 Vertex tileVS(uint id: SV_VertexID) {
     Vertex v;
@@ -43,15 +44,20 @@ Vertex tileVS(uint id: SV_VertexID) {
     return v;
 }
 float4 tilePS(Vertex v): SV_Target {
-    float y = (tex.Sample(linearClamp, v.uv).r * 255 - 16) / 219;
-    float2 uv = (chroma.Sample(linearClamp, v.uv).rg * 255 - 128) / 224;
-    float3 rgb = y + float3(1.5748 * uv.y, -0.187324 * uv.x - 0.468124 * uv.y, 1.8556 * uv.x);
     float2 size = tileSizeRadius.xy;
     float radius = min(tileSizeRadius.z, min(size.x, size.y) * 0.5);
     float2 q = (abs(v.uv - 0.5) - 0.5) * size + radius;
     float d = length(max(q, 0)) + min(max(q.x, q.y), 0) - radius;
-    float3 bg = float3(14.0/255.0, 16.0/255.0, 21.0/255.0);
-    return float4(lerp(bg, saturate(rgb), 1 - smoothstep(-0.5, 0.5, d)), 1);
+    float alpha = 1 - smoothstep(-0.5, 0.5, d);
+    float2 suv = v.uv * uvScaleOffset.xy + uvScaleOffset.zw;
+    float3 rgb = float3(17, 20, 28) / 255.0;
+    if (all(suv >= 0) && all(suv <= 1)) {
+        float y = (tex.SampleLevel(linearClamp, suv, 0).r * 255 - 16) / 219;
+        float2 uv = (chroma.SampleLevel(linearClamp, suv, 0).rg * 255 - 128) / 224;
+        rgb = y + float3(1.5748 * uv.y, -0.187324 * uv.x - 0.468124 * uv.y, 1.8556 * uv.x);
+    }
+    float3 outerBg = float3(14, 16, 21) / 255.0;
+    return float4(lerp(outerBg, saturate(rgb), alpha), 1);
 }
 "#;
 
@@ -148,14 +154,32 @@ fn view(
     srv.context("shader resource view")
 }
 
+// Map tile UVs back to a centered source scaled uniformly on both axes.
+fn fit_uv_transform(tw: f32, th: f32, sw: u32, sh: u32, fit: VideoFit) -> [f32; 4] {
+    let x = tw / sw as f32;
+    let y = th / sh as f32;
+    let scale = match fit {
+        VideoFit::Contain => x.min(y),
+        VideoFit::Cover => x.max(y),
+    };
+    let (u, v) = (x / scale, y / scale);
+    [u, v, (1.0 - u) * 0.5, (1.0 - v) * 0.5]
+}
+
 struct Planes {
+    width: u32,
+    height: u32,
     _texture: ID3D11Texture2D,
     luma: ID3D11ShaderResourceView,
     chroma: ID3D11ShaderResourceView,
 }
 
 fn nv12_planes(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Result<Planes> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
     Ok(Planes {
+        width: desc.Width,
+        height: desc.Height,
         _texture: texture.clone(),
         luma: view(device, texture, DXGI_FORMAT_R8_UNORM)?,
         chroma: view(device, texture, DXGI_FORMAT_R8G8_UNORM)?,
@@ -204,7 +228,8 @@ impl DynamicBuffer {
 
 pub fn is_device_lost(err: &anyhow::Error) -> bool {
     err.downcast_ref::<windows::core::Error>().is_some_and(|error| {
-        matches!(error.code(), DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)
+        matches!(error.code(), DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DRIVER_INTERNAL_ERROR)
     })
 }
 
@@ -218,7 +243,7 @@ pub struct D3dRenderer {
     blend: ID3D11BlendState,
     tile: Program,
     tile_geometry: DynamicBuffer,
-    last_geometry: [f32; 4],
+    last_geometry: [[f32; 4]; 2],
     planes: HashMap<usize, Result<Planes, ID3D11Texture2D>>,
     chain: IDXGISwapChain1,
     dcomp: IDCompositionDevice,
@@ -319,7 +344,7 @@ impl D3dRenderer {
             blend: blend.context("blend")?,
             tile,
             tile_geometry: DynamicBuffer::default(),
-            last_geometry: [0.0; 4],
+            last_geometry: [[0.0; 4]; 2],
             planes: HashMap::new(),
             chain,
             dcomp,
@@ -368,7 +393,9 @@ impl D3dRenderer {
         &mut self,
         tiles: &[(TileRect, &ID3D11Texture2D)],
         scale_factor: f32,
-    ) -> Result<()> {
+        fit: VideoFit,
+    ) -> Result<Vec<usize>> {
+        let mut rendered = Vec::with_capacity(tiles.len());
         if self.target.is_none() {
             let back: ID3D11Texture2D = unsafe { self.chain.GetBuffer(0)? };
             unsafe { self.device.CreateRenderTargetView(&back, None, Some(&mut self.target))? };
@@ -394,7 +421,7 @@ impl D3dRenderer {
             self.tile.bind(ctx);
             ctx.IASetInputLayout(None);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            for &(r, tex) in tiles {
+            for (index, &(r, tex)) in tiles.iter().enumerate() {
                 let key = tex.as_raw() as usize;
                 let planes = match self.planes.entry(key) {
                     Entry::Occupied(entry) => entry.into_mut(),
@@ -412,7 +439,10 @@ impl D3dRenderer {
                 };
                 let Ok(views) = planes else { continue };
                 let vp = tile_viewport(r);
-                let geometry = [vp.Width, vp.Height, 13.0 * scale_factor, 0.0];
+                let geometry = [
+                    [vp.Width, vp.Height, 13.0 * scale_factor, 0.0],
+                    fit_uv_transform(vp.Width, vp.Height, views.width, views.height, fit),
+                ];
                 if geometry != self.last_geometry {
                     self.tile_geometry.upload(
                         &self.device,
@@ -426,11 +456,20 @@ impl D3dRenderer {
                 ctx.PSSetShaderResources(0, Some(&[Some(views.luma.clone()), Some(views.chroma.clone())]));
                 ctx.RSSetViewports(Some(&[vp]));
                 ctx.Draw(4, 0);
+                rendered.push(index);
             }
             ctx.PSSetShaderResources(0, Some(&[None, None]));
-            self.chain.Present(1, DXGI_PRESENT(0)).ok()?;
+            if let Err(error) = self.chain.Present(1, DXGI_PRESENT(0)).ok() {
+                let removed = self.device.GetDeviceRemovedReason();
+                let valid = self.dcomp.CheckDeviceState();
+                if removed.is_err() || !valid.is_ok_and(|state| state.as_bool()) {
+                    return Err(windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED))
+                        .with_context(|| format!("Present failed: {error}, device: {removed:?}"));
+                }
+                return Err(error.into());
+            }
         }
-        Ok(())
+        Ok(rendered)
     }
 }
 
@@ -452,6 +491,21 @@ fn tile_viewport(r: TileRect) -> D3D11_VIEWPORT {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn centered_contain_and_cover_keep_source_aspect() {
+        for (fit, w, h) in [
+            (VideoFit::Contain, 600.0, 337.5),
+            (VideoFit::Cover, 600.0 * 16.0 / 9.0, 600.0),
+        ] {
+            let [u, v, x, y] = fit_uv_transform(600.0, 600.0, 1920, 1080, fit);
+            assert!((600.0 / u - w).abs() < 0.001);
+            assert!((600.0 / v - h).abs() < 0.001);
+            assert!((-x * w - (600.0 - w) / 2.0).abs() < 0.001);
+            assert!((-y * h - (600.0 - h) / 2.0).abs() < 0.001);
+            assert_eq!(fit_uv_transform(600.0, 600.0, 1080, 1920, fit), [v, u, y, x]);
+        }
+    }
 
     #[test]
     fn device_loss_survives_error_context() {

@@ -1,7 +1,8 @@
 //! One endpoint per room. The host owns membership, while media always travels
 //! directly over each pair's QUIC connection (including iroh relay fallback).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -9,7 +10,7 @@ use bytes::Bytes;
 use iroh::endpoint::{presets, Connection, ConnectionError, Incoming, RecvStream, SendStream, VarInt};
 use iroh::{Endpoint, EndpointAddr};
 use rand::RngCore;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 use tracing::{debug, warn};
@@ -22,9 +23,13 @@ use crate::protocol::{
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const FRAME_TIMEOUT: Duration = Duration::from_millis(500);
-const MAX_PENDING: usize = 8;
+const KEYFRAME_TIMEOUT: Duration = Duration::from_millis(2500);
+const MAX_PENDING_HANDSHAKES: usize = 8;
+// Per peer, including the frame currently being written.
+const MAX_PENDING: usize = 3;
 const CLOSE_INTENTIONAL: u32 = 0;
 const CLOSE_BACKPRESSURE: u32 = 1;
+const CLOSE_TRANSPORT_ERROR: u32 = 2;
 
 #[derive(Debug)]
 pub enum NetCommand {
@@ -45,7 +50,6 @@ pub enum NetCommand {
     },
     SendVideoFrame(VideoFramePacket),
     SendAudioPacket(AudioFramePacket),
-    SendTacticalPing { target_peer: PeerId, nx: f32, ny: f32 },
     SetPeerVideoPaused { peer_id: PeerId, paused: bool },
     RequestKeyframe { peer_id: PeerId },
 }
@@ -69,7 +73,7 @@ pub enum NetEvent {
     PeerRtt { peer_id: PeerId, rtt_ms: u32 },
     VideoFrameReceived { peer_id: PeerId, frame: VideoFramePacket },
     AudioPacketReceived { peer_id: PeerId, packet: AudioFramePacket },
-    TacticalPing { from_peer: PeerId, from_name: String, target_peer: PeerId, nx: f32, ny: f32 },
+    VideoFrameDropped { peer_id: PeerId },
     KeyframeRequested,
     VideoCongested,
     ActiveVideoReceiversChanged(usize),
@@ -91,7 +95,11 @@ pub fn spawn_network() -> (mpsc::Sender<NetCommand>, mpsc::Receiver<NetEvent>) {
                     RoomLaunch::Host { nickname, squad_name, secret_key, room_secret }
                 }
                 NetCommand::JoinRoom { nickname, ticket } => {
-                    RoomLaunch::Join { nickname, ticket }
+                    RoomLaunch::Join {
+                        nickname,
+                        ticket,
+                        guest_key: [0; 32],
+                    }
                 }
                 _ => {
                     next = commands.recv().await;
@@ -145,14 +153,19 @@ enum RoomLaunch {
     Join {
         nickname: String,
         ticket: String,
+        guest_key: [u8; 32],
     },
 }
 
 async fn session(
-    launch: RoomLaunch,
+    mut launch: RoomLaunch,
     commands: &mut Commands,
     events: &Events,
 ) -> Result<Option<NetCommand>> {
+    // rand 0.8 supplies a single seed for every bind in this guest session.
+    if let RoomLaunch::Join { guest_key, .. } = &mut launch {
+        rand::rngs::OsRng.try_fill_bytes(guest_key)?;
+    }
     let mut delays = [1, 2, 4].into_iter();
     let mut delay = None;
     loop {
@@ -201,7 +214,6 @@ async fn session_once(
             command = commands.recv() => match command {
                 Some(cmd @ NetCommand::UpdateLocalStreamMeta { .. }) => meta = stream_meta(cmd),
                 Some(NetCommand::SendVideoFrame(_) | NetCommand::SendAudioPacket(_)
-                    | NetCommand::SendTacticalPing { .. }
                     | NetCommand::SetPeerVideoPaused { .. } | NetCommand::RequestKeyframe { .. }) => {}
                 other => return Ok(other),
             }
@@ -214,6 +226,9 @@ async fn session_once(
     }
     let result = room.run(commands).await;
     let had_receivers = room.peers.values().any(|peer| !peer.paused);
+    if result.is_ok() {
+        room.close_intentionally();
+    }
     drop(room);
     if had_receivers {
         events.send(NetEvent::ActiveVideoReceiversChanged(0)).await?;
@@ -232,12 +247,14 @@ impl Link {
         endpoint: &Endpoint,
         addr: EndpointAddr,
         hello: &ControlMessage,
-    ) -> Result<(Self, Directory)> {
+    ) -> Result<(Self, Directory, String, String)> {
         let conn = endpoint.connect(addr, ALPN).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         write_control(&mut send, hello).await?;
         match read_control(&mut recv).await? {
-            ControlMessage::Welcome { peers } => Ok((Self { conn, send, recv }, peers)),
+            ControlMessage::Welcome { peers, host_name, squad_name } => {
+                Ok((Self { conn, send, recv }, peers, host_name, squad_name))
+            }
             ControlMessage::Reject { reason } => Err(SessionError::Rejected(reason).into()),
             _ => bail!("expected Welcome"),
         }
@@ -326,11 +343,50 @@ impl VideoDelivery {
     }
 }
 
+// Single producer and single consumer. The producer must be able to replace
+// the queued dependency chain atomically when a newer keyframe arrives.
+#[derive(Default)]
+struct VideoQueue {
+    pending: Mutex<VecDeque<(bool, Bytes)>>,
+    ready: Notify,
+}
+
+impl VideoQueue {
+    fn queue(&self) -> std::sync::MutexGuard<'_, VecDeque<(bool, Bytes)>> {
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn push(&self, keyframe: bool, bytes: Bytes) -> bool {
+        let mut queue = self.queue();
+        if keyframe {
+            queue.clear();
+        } else if queue.len() >= MAX_PENDING - 1 {
+            // Losing this delta breaks the chain. Don't spend uplink on a
+            // backlog that's about to be superseded by the recovery IDR.
+            queue.retain(|(idr, _)| *idr);
+            return false;
+        }
+        queue.push_back((keyframe, bytes));
+        drop(queue);
+        self.ready.notify_one();
+        true
+    }
+
+    async fn next(&self) -> (bool, Bytes) {
+        loop {
+            if let Some(frame) = self.queue().pop_front() {
+                return frame;
+            }
+            self.ready.notified().await;
+        }
+    }
+}
+
 struct Peer {
     entry: PeerDirectoryEntry,
     conn: Connection,
     control: mpsc::Sender<ControlMessage>,
-    video: mpsc::Sender<(bool, Bytes)>,
+    video: Arc<VideoQueue>,
     delivery: VideoDelivery,
     paused: bool,
 }
@@ -346,7 +402,9 @@ impl Peer {
 
 impl Drop for Peer {
     fn drop(&mut self) {
-        self.conn.close(CLOSE_INTENTIONAL.into(), b"left room");
+        if self.conn.close_reason().is_none() {
+            self.conn.close(CLOSE_TRANSPORT_ERROR.into(), b"peer link failed");
+        }
     }
 }
 
@@ -361,6 +419,7 @@ struct Room {
     self_id: PeerId,
     host_id: PeerId,
     nickname: String,
+    squad_name: String,
     secret: [u8; 16],
     peers: HashMap<PeerId, Peer>,
     directory: watch::Sender<Directory>,
@@ -373,14 +432,30 @@ struct Room {
     started: Instant,
 }
 
+impl Drop for Room {
+    fn drop(&mut self) {
+        // The app also drops its event receiver on leave/shutdown, which can
+        // cancel the session before the queued LeaveRoom command is polled.
+        if self.events.is_closed() {
+            self.close_intentionally();
+        }
+    }
+}
+
 impl Room {
+    fn close_intentionally(&self) {
+        for peer in self.peers.values() {
+            peer.conn.close(CLOSE_INTENTIONAL.into(), b"left room");
+        }
+    }
+
     async fn open(launch: RoomLaunch, events: Events) -> Result<Self> {
         let (nickname, invitation, secret_key, fixed_room_secret, host_squad_name) = match launch {
             RoomLaunch::Host { nickname, squad_name, secret_key, room_secret } => {
                 (nickname, None, secret_key, room_secret, squad_name)
             }
-            RoomLaunch::Join { nickname, ticket } => {
-                (nickname, Some(RoomTicket::decode(&ticket)?), None, None, String::new())
+            RoomLaunch::Join { nickname, ticket, guest_key } => {
+                (nickname, Some(RoomTicket::decode(&ticket)?), Some(guest_key), None, String::new())
             }
         };
         let mut builder = Endpoint::builder(presets::N0).alpns(vec![ALPN.to_vec()]);
@@ -388,10 +463,10 @@ impl Room {
             builder = builder.secret_key(iroh::SecretKey::from_bytes(&bytes));
         }
         let endpoint = builder.bind().await?;
-        endpoint.online().await;
+        let _ = timeout(Duration::from_millis(1800), endpoint.online()).await;
         let self_id = PeerId(endpoint.id().to_string());
         let is_join = invitation.is_some();
-        let ticket = match invitation {
+        let mut ticket = match invitation {
             Some(ticket) => ticket,
             None => {
                 let room_secret = match fixed_room_secret {
@@ -427,6 +502,7 @@ impl Room {
             self_id: self_id.clone(),
             host_id,
             nickname,
+            squad_name: squad_name.clone(),
             secret: ticket.room_secret,
             peers: HashMap::new(),
             directory: watch::channel(Vec::new()).0,
@@ -438,23 +514,33 @@ impl Room {
             tasks: JoinSet::new(),
             started: Instant::now(),
         };
-        let encoded = ticket.encode()?;
         if is_join {
             ensure!(!room.is_host(), "cannot join self");
-            let (link, peers) = Link::dial(&room.endpoint, ticket.host.clone(), &room.hello()).await?;
+            let (link, peers, host_name, new_name) =
+                Link::dial(&room.endpoint, ticket.host.clone(), &room.hello()).await?;
             ensure!(peers.len() < MAX_ROOM_PEERS - 1, "invalid room directory");
+            if !host_name.trim().is_empty() {
+                ticket.host_name = host_name;
+            }
+            if !new_name.trim().is_empty() {
+                room.squad_name = new_name;
+                ticket.squad_name.clone_from(&room.squad_name);
+            }
+            let encoded = ticket.encode()?;
             let host = PeerDirectoryEntry {
                 id: room.host_id.clone(),
                 name: ticket.host_name,
                 addr: ticket.host,
             };
-            room.events.send(NetEvent::RoomJoined { self_id, ticket: encoded, squad_name }).await?;
+            room.events.send(NetEvent::RoomJoined {
+                self_id, ticket: encoded, squad_name: room.squad_name.clone(),
+            }).await?;
             room.attach(link, host, None).await?;
             for entry in peers {
                 room.learn(entry)?;
             }
         } else {
-            room.events.send(NetEvent::RoomHosted { self_id, ticket: encoded, squad_name }).await?;
+            room.events.send(NetEvent::RoomHosted { self_id, ticket: ticket.encode()?, squad_name }).await?;
         }
         Ok(room)
     }
@@ -507,7 +593,7 @@ impl Room {
             let entry = entry.clone();
             let task = self.tasks.spawn(async move {
                 let dial = Link::dial(&endpoint, entry.addr.clone(), &hello);
-                let (link, _) = timeout(HANDSHAKE_TIMEOUT, dial).await??;
+                let (link, ..) = timeout(HANDSHAKE_TIMEOUT, dial).await??;
                 Ok(Some(Handshake { link, entry, inbound: false }))
             });
             self.dialing.insert(id, task);
@@ -525,7 +611,7 @@ impl Room {
                     Some(cmd) => self.command(cmd),
                     None => return Ok(None),
                 },
-                incoming = self.endpoint.accept(), if self.tasks.len() < MAX_PENDING + self.peers.len() => {
+                incoming = self.endpoint.accept(), if self.tasks.len() < MAX_PENDING_HANDSHAKES + self.peers.len() => {
                     let incoming = incoming.context("endpoint closed")?;
                     let directory = (!self.is_host()).then(|| self.directory.subscribe());
                     let accept = accept_peer(incoming, self.secret, self.self_id.clone(), directory);
@@ -561,6 +647,11 @@ impl Room {
         if !self.is_host() && !self.directory.borrow().iter().any(|p| p.id == entry.id) {
             return Ok(());
         }
+        // A guest can reconnect with the same authenticated identity before
+        // the old connection times out. Retire that link before applying capacity.
+        if self.is_host() && inbound && self.peers.contains_key(&entry.id) {
+            self.remove(entry.id.clone()).await?;
+        }
         if self.peers.len() >= MAX_ROOM_PEERS - 1 || self.peers.contains_key(&entry.id) {
             if inbound {
                 self.tasks.spawn(async move {
@@ -576,7 +667,11 @@ impl Room {
             } else {
                 Vec::new()
             };
-            ControlMessage::Welcome { peers }
+            ControlMessage::Welcome {
+                peers,
+                host_name: if self.is_host() { self.nickname.clone() } else { String::new() },
+                squad_name: self.squad_name.clone(),
+            }
         });
         if self.is_host() {
             self.broadcast(&ControlMessage::PeerJoined(entry.clone()));
@@ -596,7 +691,8 @@ impl Room {
             name: entry.name.clone(),
         }).await?;
         let (control, outbound) = mpsc::channel(16);
-        let (video, frames) = mpsc::channel(2);
+        let video = Arc::new(VideoQueue::default());
+        let frames = video.clone();
         let peer = Peer {
             entry,
             conn: link.conn.clone(),
@@ -687,6 +783,7 @@ impl Room {
             }
             ControlMessage::SetVideoPaused { paused } if paused != peer.paused => {
                 peer.paused = paused;
+                peer.video.queue().clear();
                 peer.delivery.waiting_for_idr = true;
                 self.receivers_changed().await?;
                 if !paused {
@@ -700,18 +797,6 @@ impl Room {
                 let now = self.started.elapsed().as_millis() as u64;
                 let rtt_ms = now.saturating_sub(sent_ms).min(u64::from(u32::MAX)) as u32;
                 let _ = self.events.try_send(NetEvent::PeerRtt { peer_id: id, rtt_ms });
-            }
-            ControlMessage::TacticalPing { target_peer, nx, ny }
-                if nx.is_finite() && ny.is_finite() =>
-            {
-                let from_name = peer.entry.name.clone();
-                let _ = self.events.try_send(NetEvent::TacticalPing {
-                    from_peer: id,
-                    from_name,
-                    target_peer,
-                    nx: nx.clamp(0.0, 1.0),
-                    ny: ny.clamp(0.0, 1.0),
-                });
             }
             _ => {}
         }
@@ -735,7 +820,7 @@ impl Room {
                         continue;
                     }
                     let bytes = encoded.get_or_insert_with(|| frame.encode_to_bytes());
-                    if bytes.is_empty() || peer.video.try_send((keyframe, bytes.clone())).is_err() {
+                    if bytes.is_empty() || !peer.video.push(keyframe, bytes.clone()) {
                         peer.delivery.dropped(Instant::now(), &self.events);
                     } else if keyframe {
                         peer.delivery.waiting_for_idr = false;
@@ -760,15 +845,6 @@ impl Room {
                     peer.send(ControlMessage::RequestKeyframe);
                 }
             }
-            NetCommand::SendTacticalPing { target_peer, nx, ny }
-                if nx.is_finite() && ny.is_finite() =>
-            {
-                self.broadcast(&ControlMessage::TacticalPing {
-                    target_peer,
-                    nx: nx.clamp(0.0, 1.0),
-                    ny: ny.clamp(0.0, 1.0),
-                });
-            }
             _ => {}
         }
     }
@@ -782,7 +858,7 @@ async fn run_peer(
     updates: &mpsc::Sender<Update>,
     events: &Events,
     mut outbound: mpsc::Receiver<ControlMessage>,
-    frames: mpsc::Receiver<(bool, Bytes)>,
+    frames: Arc<VideoQueue>,
 ) -> Result<()> {
     let Link { conn, mut send, recv } = link;
     tokio::select! {
@@ -807,27 +883,36 @@ async fn receive_control(
 ) -> Result<()> {
     loop {
         let message = read_control(&mut recv).await?;
+        if matches!(message, ControlMessage::LegacyIgnored { .. }) {
+            continue;
+        }
         updates.send(Update { id: id.clone(), connection, message: Some(message) }).await?;
     }
 }
 
+fn frame_timeout(keyframe: bool) -> Duration {
+    if keyframe { KEYFRAME_TIMEOUT } else { FRAME_TIMEOUT }
+}
+
 async fn send_video(
     conn: &Connection,
-    mut frames: mpsc::Receiver<(bool, Bytes)>,
+    frames: Arc<VideoQueue>,
     events: &Events,
 ) -> Result<()> {
     let mut delivery = VideoDelivery::default();
-    while let Some((keyframe, bytes)) = frames.recv().await {
+    loop {
+        let (keyframe, bytes) = frames.next().await;
         if !delivery.accepts(keyframe) {
             delivery.dropped(Instant::now(), events);
             continue;
         }
-        let Ok(stream) = timeout(FRAME_TIMEOUT, conn.open_uni()).await else {
+        let limit = frame_timeout(keyframe);
+        let Ok(stream) = timeout(limit, conn.open_uni()).await else {
             delivery.dropped(Instant::now(), events);
             continue;
         };
         let mut stream = stream?;
-        match timeout(FRAME_TIMEOUT, stream.write_chunk(bytes)).await {
+        match timeout(limit, stream.write_chunk(bytes)).await {
             Ok(Ok(())) if stream.finish().is_ok() => delivery.waiting_for_idr = false,
             _ => {
                 let _ = stream.reset(0u32.into());
@@ -835,22 +920,30 @@ async fn send_video(
             }
         }
     }
-    Ok(())
+}
+
+async fn read_video(stream: &mut RecvStream) -> Result<VideoFramePacket> {
+    let mut header = [0; VIDEO_HEADER_SIZE];
+    timeout(FRAME_TIMEOUT, stream.read_exact(&mut header)).await??;
+    let limit = frame_timeout(header[1] & VideoFramePacket::KEYFRAME != 0);
+    let payload = timeout(limit, stream.read_to_end(MAX_VIDEO_PAYLOAD)).await??;
+    VideoFramePacket::decode_parts(&header, payload.into())
 }
 
 async fn receive_video(conn: &Connection, id: &PeerId, events: &Events) -> Result<()> {
     loop {
         let mut stream = conn.accept_uni().await?;
-        let read = stream.read_to_end(VIDEO_HEADER_SIZE + MAX_VIDEO_PAYLOAD);
-        let Ok(Ok(bytes)) = timeout(FRAME_TIMEOUT, read).await else {
-            continue;
-        };
-        if events.capacity() <= 8 {
-            continue;
+        let frame = read_video(&mut stream).await;
+        drop(stream);
+        if let Ok(frame) = frame {
+            if events.capacity() > 8 && events.try_send(NetEvent::VideoFrameReceived {
+                peer_id: id.clone(), frame,
+            }).is_ok() {
+                continue;
+            }
         }
-        if let Ok(frame) = VideoFramePacket::decode_bytes(bytes.into()) {
-            let _ = events.try_send(NetEvent::VideoFrameReceived { peer_id: id.clone(), frame });
-        }
+        // Even a static desktop needs another IDR after its last update is lost.
+        events.send(NetEvent::VideoFrameDropped { peer_id: id.clone() }).await?;
     }
 }
 
@@ -869,6 +962,35 @@ async fn receive_audio(conn: &Connection, id: &PeerId, events: &Events) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_codes_preserve_legacy_leave_and_backpressure() {
+        assert_eq!((CLOSE_INTENTIONAL, CLOSE_BACKPRESSURE, CLOSE_TRANSPORT_ERROR), (0, 1, 2));
+    }
+
+    #[test]
+    fn queued_deltas_never_block_a_new_keyframe() {
+        let frames = VideoQueue::default();
+        for _ in 1..MAX_PENDING {
+            assert!(frames.push(false, Bytes::from_static(b"delta")));
+        }
+        assert!(frames.push(true, Bytes::from_static(b"first idr")));
+        assert!(frames.push(false, Bytes::from_static(b"delta")));
+        assert!(!frames.push(false, Bytes::from_static(b"overflow")));
+        assert_eq!(frames.queue().len(), 1);
+        assert!(frames.push(true, Bytes::from_static(b"idr")));
+        assert!(frames.push(false, Bytes::from_static(b"next")));
+        let mut queue = frames.queue();
+        assert_eq!(queue.pop_front(), Some((true, Bytes::from_static(b"idr"))));
+        assert_eq!(queue.pop_front(), Some((false, Bytes::from_static(b"next"))));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn keyframes_have_a_longer_transfer_deadline() {
+        assert_eq!(frame_timeout(true), Duration::from_millis(2500));
+        assert_eq!(frame_timeout(false), Duration::from_millis(500));
+    }
 
     #[test]
     fn congestion_suppresses_dependent_frames_and_limits_requests() {
@@ -893,7 +1015,7 @@ mod tests {
         let (commands, mut rx) = mpsc::channel(1);
         let (events, _events_rx) = mpsc::channel(1);
         commands.send(NetCommand::LeaveRoom).await.unwrap();
-        let launch = RoomLaunch::Join { nickname: "p".into(), ticket: "unused".into() };
+        let launch = RoomLaunch::Join { nickname: "p".into(), ticket: "unused".into(), guest_key: [0; 32] };
         let mut delay = Some(Duration::from_secs(4));
         let next = timeout(Duration::from_secs(1), session_once(launch, &mut rx, &events, &mut delay))
             .await.unwrap().unwrap();

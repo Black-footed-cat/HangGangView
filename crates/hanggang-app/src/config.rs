@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use hanggang_core::domain::StreamPreset;
+use hanggang_core::{domain::StreamPreset, protocol::RoomTicket};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +22,14 @@ pub struct SavedSquad {
     pub last_used_unix: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VideoFit {
+    #[default]
+    Contain,
+    Cover,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub nickname: String,
@@ -30,6 +37,13 @@ pub struct Config {
     pub share_game_audio: bool,
     pub self_preview: bool,
     pub pip_opacity: u8,
+    pub view_layout: String,
+    pub split_direction: String,
+    pub video_fit: VideoFit,
+    pub include_self_in_grid: bool,
+    pub split_ratio: f32,
+    pub spotlight_ratio: f32,
+    pub minimal_hud: bool,
     pub window_width: u32,
     pub window_height: u32,
     pub host_secret_key: Option<[u8; 32]>,
@@ -49,6 +63,13 @@ impl Default for Config {
             share_game_audio: true,
             self_preview: true,
             pip_opacity: 95,
+            view_layout: "auto".into(),
+            split_direction: "auto".into(),
+            video_fit: VideoFit::Contain,
+            include_self_in_grid: false,
+            split_ratio: 0.5,
+            spotlight_ratio: 0.74,
+            minimal_hud: false,
             window_width: 1220,
             window_height: 740,
             host_secret_key: None,
@@ -107,8 +128,20 @@ impl Config {
         config.window_width = config.window_width.clamp(660, 16384);
         config.window_height = config.window_height.clamp(440, 16384);
         config.pip_opacity = config.pip_opacity.clamp(45, 100);
+        config.normalize_view();
         config.nickname = config.nickname.chars().take(24).collect();
         config
+    }
+
+    pub fn normalize_view(&mut self) {
+        if !matches!(self.view_layout.as_str(), "auto" | "quad" | "spotlight") {
+            self.view_layout = "auto".into();
+        }
+        if !matches!(self.split_direction.as_str(), "auto" | "horizontal" | "vertical") {
+            self.split_direction = "auto".into();
+        }
+        self.split_ratio = self.split_ratio.clamp(0.35, 0.65);
+        self.spotlight_ratio = self.spotlight_ratio.clamp(0.55, 0.82);
     }
 
     pub fn save_error(&self) -> Option<&'static str> {
@@ -147,16 +180,21 @@ impl Config {
 
     pub fn upsert_squad(&mut self, mut squad: SavedSquad) {
         squad.last_used_unix = now_unix();
-        if let Some(pos) = self
-            .saved_squads
-            .iter()
-            .position(|s| s.id == squad.id || (!squad.ticket.is_empty() && s.ticket == squad.ticket))
-        {
-            let existing = self.saved_squads.remove(pos);
-            if squad.room_secret.is_none() {
-                squad.room_secret = existing.room_secret;
+        let identity = |ticket: &str| RoomTicket::decode(ticket).ok()
+            .map(|t| (t.host.id, t.room_secret));
+        let guest = if squad.is_host { None } else { identity(&squad.ticket) };
+        let mut preserved = false;
+        self.saved_squads.retain(|old| {
+            let matches = old.is_host == squad.is_host && (old.id == squad.id
+                || (!squad.ticket.is_empty() && old.ticket == squad.ticket)
+                || (guest.is_some() && identity(&old.ticket) == guest));
+            if matches && !preserved {
+                squad.id.clone_from(&old.id);
+                squad.room_secret = squad.room_secret.or(old.room_secret);
+                preserved = true;
             }
-        }
+            !matches
+        });
         self.saved_squads.insert(0, squad);
         self.saved_squads.truncate(8);
     }
@@ -165,6 +203,41 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshed_guest_ticket_reuses_the_saved_entry() {
+        let mut cfg = Config::default();
+        let save = |id: &str, host: u8, secret: u8| SavedSquad {
+            id: id.into(),
+            name: id.into(),
+            ticket: RoomTicket {
+                host: iroh::EndpointAddr::new(iroh::SecretKey::from_bytes(&[host; 32]).public()),
+                room_secret: [secret; 16],
+                host_name: id.into(),
+                squad_name: id.into(),
+            }.encode().unwrap(),
+            is_host: false,
+            room_secret: None,
+            last_used_unix: 0,
+        };
+        cfg.upsert_squad(save("first", 7, 1));
+        cfg.upsert_squad(save("other host", 8, 1));
+        cfg.upsert_squad(save("other room", 7, 2));
+        let updated = save("renamed", 7, 1);
+        cfg.upsert_squad(updated.clone());
+        assert_eq!(cfg.saved_squads.len(), 3);
+        assert_eq!(cfg.saved_squads[0].id, "first");
+        assert_eq!(cfg.saved_squads[0].ticket, updated.ticket);
+    }
+
+    #[test]
+    fn missing_view_fields_and_ratio_limits() {
+        let mut cfg: Config = serde_json::from_str(r#"{"split_ratio":0,"spotlight_ratio":1}"#).unwrap();
+        cfg.normalize_view();
+        assert_eq!(cfg.video_fit, VideoFit::Contain);
+        assert_eq!(cfg.view_layout, "auto");
+        assert_eq!((cfg.split_ratio, cfg.spotlight_ratio), (0.35, 0.82));
+    }
 
     #[test]
     fn corrupt_config_preserves_the_first_backup() {

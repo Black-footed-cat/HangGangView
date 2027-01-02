@@ -1,16 +1,31 @@
 # HangGangView v2 — Obsidian Studio
 
-HangGangView v2 pairs a zero-copy Windows D3D11/WGC/Media Foundation/iroh P2P video engine with a transparent WebView2 (`wry`) Obsidian Studio UI layered via DirectComposition.
+## Windows composition
 
-## Core Architecture
+The undecorated video window owns the DirectComposition swapchain. An owned WebView2 window tracks its client rectangle in screen coordinates. Only video-window resize events change the swapchain dimensions. The UI reports physical-pixel tile bounds and viewport dimensions through `tileRects`. A layout arriving before its matching swapchain resize stays pending.
 
-- **Zero-Copy Video Layer (`D3dRenderer`)**: DirectComposition (`IDCompositionDevice` + `CreateTargetForHwnd(hwnd, false)` + `CreateSwapChainForComposition`) renders up to four hardware-decoded NV12 streams (`720p60`, `1080p30`, `1080p60`, `1440p60`) plus zero-copy local self-preview directly underneath the transparent WebView2 child HWND.
-- **Transparent UI Layer (`crates/hanggang-app/ui/index.html`)**: Served offline from embedded binary bytes via `hgv://localhost/` (`Pretendard` Regular/Medium/SemiBold bundled locally). Reports exact DOM bounding boxes for every video tile and self-preview card (`tileRects`) so D3D11 aligns video surfaces pixel-for-pixel behind transparent tile slots.
-- **Serverless Persistent Squads**: Hosts generate and persist a deterministic `iroh::SecretKey` and per-squad `room_secret` in `config.json`. Invite codes (`HGV1-...`) are shared once; subsequent sessions reconnect with a single click from the Saved Squads lobby.
-- **Tactical Ping**: Right-clicking (or `Alt+Click`) any teammate feed broadcasts normalized `(nx, ny)` coordinates over the P2P QUIC control stream (`ControlMessage::TacticalPing`) and displays an animated ring + caller tag across the squad.
-- **Always-On-Top Mini-PIP (`F10`)**: Collapses the window to a borderless `440×248` always-on-top viewport with quick teammate switching and restores normal bounds on exit.
-- **Visual Window Picker**: Captures on-demand `240×135` `PrintWindow` PNG thumbnails when opening the source picker.
+The offline UI loads embedded HTML and Pretendard fonts from `hgv://localhost/`. The window picker uses on-demand GDI thumbnails scaled to 240 × 135 before PNG encoding.
 
-## Palette & Motion
+## Capture and playback
 
-- Canvas `#07080A`, frosted top-lit glass `rgba(15, 18, 25, 0.76)` with `backdrop-filter: blur(26px)` and top specular hairline, monochrome primary actions `#F5F7FA`, muted obsidian mint `#3FCF8E`, refined coral `#FF453A`, WCAG AA muted text `#8A93A5`, minimum functional text `11px`.
+Available presets are 720p30, 720p60, 1080p30, 1080p60 and 1440p60. WGC supplies BGRA frames to a D3D11 video processor. If conversion is unavailable, the encoder reads a staging surface, converts to limited-range BT.709 NV12, and feeds a memory sample to Media Foundation. Decoded NV12 tiles use separate luma and chroma shader views. A peer is ready after its first successful draw and presentation.
+
+## Viewing
+
+The titlebar switches feeds. Auto, quad and spotlight layouts use the same tile measurements. Contain preserves the complete picture with a `#11141C` matte. Cover crops around the center. Mini PIP opens at 440 × 248 logical pixels and restores the original monitor and logical size on exit.
+
+Minimizing the app or pausing a peer releases the affected decoders immediately. Switching focus or PIP keeps hidden feeds warm for two seconds. Returning to a suspended feed resumes video and requests a keyframe. Audio subscriptions stay independent. Local capture stops when no peer is watching and the local preview is disabled, minimized or replaced by a remote PIP feed.
+
+## Upload budget
+
+Each peer can have one frame in the writer and two waiting. A new keyframe replaces the waiting frames. Queue overflow discards queued deltas and requests a fresh keyframe. Connection setup has a separate concurrency limit.
+
+The encoder targets the full preset bitrate for up to one receiver, 72% for two and 55% for three. The two reduced targets have a floor of 1.8 Mbps and caps of 7.5 and 5.5 Mbps respectively, without exceeding the original preset. These targets exclude transport overhead and depend on the encoder accepting live rate changes.
+
+## Room identity
+
+Hosts persist a per-installation endpoint key and a separate secret for each saved squad. Guests keep one ephemeral identity through reconnects. Updated guest invitations replace saved entries with the same host endpoint ID and room secret.
+
+## Palette
+
+The `#0E1015` canvas supports dark glass controls, `#DCE2EC` primary text, `#A6B0C1` muted text, `#61DAA9` live status and `#E05D55` sharing status. The minimum functional text size is 11 px.

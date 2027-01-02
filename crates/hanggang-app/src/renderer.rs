@@ -202,15 +202,13 @@ fn nv12_to_bgra(src: &[u8], pitch: usize, width: usize, height: usize) -> Vec<u8
     for (row, dst) in out.chunks_exact_mut(width * 4).enumerate() {
         let y = &luma[row * pitch..];
         let uv = &chroma[row / 2 * pitch..];
-        for (x, pixel) in dst.chunks_exact_mut(4).enumerate() {
+        for (x, pixel) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             // Limited-range BT.709 as in tilePS, with 14 fractional bits.
             let l = 19077 * (i32::from(y[x]) - 16);
             let u = i32::from(uv[x & !1]) - 128;
             let v = i32::from(uv[x | 1]) - 128;
             let channel = |c: i32| ((l + c + 8192) >> 14).clamp(0, 255) as u8;
-            pixel.copy_from_slice(&[
-                channel(34610 * u), channel(-3494 * u - 8731 * v), channel(29372 * v), 255,
-            ]);
+            *pixel = [channel(34610 * u), channel(-3494 * u - 8731 * v), channel(29372 * v), 255];
         }
     }
     out

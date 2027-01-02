@@ -971,7 +971,7 @@ impl Desktop {
         let _ = sync_hwnd_rect(video_hwnd, ui_hwnd);
 
         let mut web_context = WebContext::new(Some(webview_data_dir()));
-        let webview = WebViewBuilder::new_with_web_context(&mut web_context)
+        let webview = WebViewBuilder::with_web_context(&mut web_context)
             .with_transparent(true)
             .with_custom_protocol("hgv".into(), |_id, req| serve_asset(req.uri().path()))
             .with_navigation_handler(|url| is_app_document(&url))

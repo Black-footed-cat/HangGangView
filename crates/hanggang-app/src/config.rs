@@ -104,22 +104,17 @@ impl Config {
 
     pub fn upsert_squad(&mut self, mut squad: SavedSquad) {
         squad.last_used_unix = now_unix();
-        if let Some(existing) = self
+        if let Some(pos) = self
             .saved_squads
-            .iter_mut()
-            .find(|s| s.id == squad.id || (!squad.ticket.is_empty() && s.ticket == squad.ticket))
+            .iter()
+            .position(|s| s.id == squad.id || (!squad.ticket.is_empty() && s.ticket == squad.ticket))
         {
-            existing.name = squad.name;
-            existing.ticket = squad.ticket;
-            existing.is_host = squad.is_host;
-            if squad.room_secret.is_some() {
-                existing.room_secret = squad.room_secret;
+            let existing = self.saved_squads.remove(pos);
+            if squad.room_secret.is_none() {
+                squad.room_secret = existing.room_secret;
             }
-            existing.last_used_unix = squad.last_used_unix;
-        } else {
-            self.saved_squads.insert(0, squad);
         }
-        self.saved_squads.sort_by(|a, b| b.last_used_unix.cmp(&a.last_used_unix));
+        self.saved_squads.insert(0, squad);
         self.saved_squads.truncate(8);
     }
 }

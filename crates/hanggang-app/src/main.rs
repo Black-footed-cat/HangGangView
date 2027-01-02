@@ -1606,6 +1606,10 @@ impl App {
                 }
             } else if let Some(feed) = self.feeds.get(&PeerId(dom.peer_id.clone())) {
                 if let Some(frame) = feed.frame.as_ref() {
+                    debug_assert_eq!(
+                        (frame.width, frame.height),
+                        (feed.preset.width(), feed.preset.height())
+                    );
                     tiles.push((rect, &frame.texture));
                 }
             }

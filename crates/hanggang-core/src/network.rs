@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
-use iroh::endpoint::{presets, Connection, Incoming, RecvStream, SendStream};
+use iroh::endpoint::{presets, Connection, ConnectionError, Incoming, RecvStream, SendStream, VarInt};
 use iroh::{Endpoint, EndpointAddr};
 use rand::RngCore;
 use tokio::sync::{mpsc, watch};
@@ -23,6 +23,8 @@ use crate::protocol::{
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const FRAME_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_PENDING: usize = 8;
+const CLOSE_INTENTIONAL: u32 = 0;
+const CLOSE_BACKPRESSURE: u32 = 1;
 
 #[derive(Debug)]
 pub enum NetCommand {
@@ -52,6 +54,7 @@ pub enum NetCommand {
 pub enum NetEvent {
     RoomHosted { self_id: PeerId, ticket: String, squad_name: String },
     RoomJoined { self_id: PeerId, ticket: String, squad_name: String },
+    Reconnecting,
     RoomError(String),
     PeerConnected { peer_id: PeerId, name: String },
     PeerDisconnected { peer_id: PeerId },
@@ -68,6 +71,7 @@ pub enum NetEvent {
     AudioPacketReceived { peer_id: PeerId, packet: AudioFramePacket },
     TacticalPing { from_peer: PeerId, from_name: String, target_peer: PeerId, nx: f32, ny: f32 },
     KeyframeRequested,
+    VideoCongested,
     ActiveVideoReceiversChanged(usize),
 }
 
@@ -122,6 +126,15 @@ fn stream_meta(command: NetCommand) -> Option<ControlMessage> {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum SessionError {
+    #[error("host disconnected")]
+    HostLost,
+    #[error("room rejected: {0}")]
+    Rejected(String),
+}
+
+#[derive(Clone)]
 enum RoomLaunch {
     Host {
         nickname: String,
@@ -140,7 +153,46 @@ async fn session(
     commands: &mut Commands,
     events: &Events,
 ) -> Result<Option<NetCommand>> {
-    let setup = timeout(Duration::from_secs(45), Room::open(launch, events.clone()));
+    let mut delays = [1, 2, 4].into_iter();
+    let mut delay = None;
+    loop {
+        let result = session_once(launch.clone(), commands, events, &mut delay).await;
+        let error = match result {
+            Ok(next) => return Ok(next),
+            Err(error) => error,
+        };
+        match error.downcast_ref::<SessionError>() {
+            Some(SessionError::HostLost) if delay.is_none() => {
+                delays = [1, 2, 4].into_iter();
+                events.send(NetEvent::Reconnecting).await?;
+            }
+            Some(SessionError::Rejected(_)) => return Err(error),
+            _ if delay.is_none() => return Err(error),
+            _ => {}
+        }
+        let Some(seconds) = delays.next() else { return Err(error) };
+        warn!(%error, seconds, "retrying host connection");
+        delay = Some(Duration::from_secs(seconds));
+    }
+}
+
+async fn session_once(
+    launch: RoomLaunch,
+    commands: &mut Commands,
+    events: &Events,
+    retry: &mut Option<Duration>,
+) -> Result<Option<NetCommand>> {
+    let delay = *retry;
+    // LeaveRoom or a new launch cancels both the backoff and the handshake.
+    let setup = async {
+        let limit = if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+            HANDSHAKE_TIMEOUT
+        } else {
+            Duration::from_secs(45)
+        };
+        timeout(limit, Room::open(launch, events.clone())).await
+    };
     tokio::pin!(setup);
     let mut meta = None;
     let mut room = loop {
@@ -155,6 +207,7 @@ async fn session(
             }
         }
     };
+    *retry = None;
     if let Some(meta) = meta {
         room.broadcast(&meta);
         room.meta = Some(meta);
@@ -185,7 +238,7 @@ impl Link {
         write_control(&mut send, hello).await?;
         match read_control(&mut recv).await? {
             ControlMessage::Welcome { peers } => Ok((Self { conn, send, recv }, peers)),
-            ControlMessage::Reject { reason } => bail!("room rejected: {reason}"),
+            ControlMessage::Reject { reason } => Err(SessionError::Rejected(reason).into()),
             _ => bail!("expected Welcome"),
         }
     }
@@ -235,11 +288,50 @@ async fn accept_peer(
     Ok(Some(Handshake { link, entry, inbound: true }))
 }
 
+// Track each recipient independently. Once a reference is lost, sending more
+// dependent frames only fills the link and delays the next recovery frame.
+#[derive(Default)]
+struct VideoDelivery {
+    waiting_for_idr: bool,
+    dropped: u64,
+    last_request: Option<Instant>,
+    pressure_since: Option<Instant>,
+}
+
+impl VideoDelivery {
+    fn accepts(&self, keyframe: bool) -> bool {
+        keyframe || !self.waiting_for_idr
+    }
+
+    fn dropped(&mut self, now: Instant, events: &Events) {
+        self.waiting_for_idr = true;
+        self.dropped = self.dropped.saturating_add(1);
+        if let Some(last) = self.last_request {
+            let elapsed = now.duration_since(last);
+            if elapsed < Duration::from_millis(750) {
+                return;
+            }
+            if elapsed > Duration::from_secs(2) {
+                self.pressure_since = None;
+            }
+        }
+        let since = self.pressure_since.get_or_insert(now);
+        if now.duration_since(*since) >= Duration::from_secs(5) {
+            let _ = events.try_send(NetEvent::VideoCongested);
+            *since = now;
+        }
+        if events.try_send(NetEvent::KeyframeRequested).is_ok() {
+            self.last_request = Some(now);
+        }
+    }
+}
+
 struct Peer {
     entry: PeerDirectoryEntry,
     conn: Connection,
     control: mpsc::Sender<ControlMessage>,
-    video: mpsc::Sender<Bytes>,
+    video: mpsc::Sender<(bool, Bytes)>,
+    delivery: VideoDelivery,
     paused: bool,
 }
 
@@ -247,14 +339,14 @@ impl Peer {
     fn send(&self, message: ControlMessage) {
         if self.control.try_send(message).is_err() {
             // Never silently discard a directory or pause change.
-            self.conn.close(0u32.into(), b"control backlog");
+            self.conn.close(CLOSE_BACKPRESSURE.into(), b"control backlog");
         }
     }
 }
 
 impl Drop for Peer {
     fn drop(&mut self) {
-        self.conn.close(0u32.into(), b"left room");
+        self.conn.close(CLOSE_INTENTIONAL.into(), b"left room");
     }
 }
 
@@ -458,7 +550,7 @@ impl Room {
                 _ = tick.tick() => {
                     self.dial_missing();
                     let sent_ms = self.started.elapsed().as_millis() as u64;
-                    self.broadcast(&ControlMessage::Ping { nonce: rand::random(), sent_ms });
+                    self.broadcast(&ControlMessage::Ping { nonce: sent_ms, sent_ms });
                 }
             }
         }
@@ -510,6 +602,7 @@ impl Room {
             conn: link.conn.clone(),
             control,
             video,
+            delivery: VideoDelivery::default(),
             paused: false,
         };
         if let Some(msg) = welcome {
@@ -542,16 +635,24 @@ impl Room {
     }
 
     async fn remove(&mut self, peer_id: PeerId) -> Result<()> {
-        if self.peers.remove(&peer_id).is_none() {
-            return Ok(());
-        }
+        let Some(peer) = self.peers.remove(&peer_id) else { return Ok(()) };
+        let intentional = matches!(
+            peer.conn.close_reason(),
+            Some(ConnectionError::ApplicationClosed(close))
+                if close.error_code == VarInt::from(CLOSE_INTENTIONAL)
+        );
+        debug!(?peer_id, dropped = peer.delivery.dropped, "peer video queue closed");
+        drop(peer);
         if self.is_host() {
             self.broadcast(&ControlMessage::PeerLeft { peer_id: peer_id.clone() });
         }
         let host_left = peer_id == self.host_id;
         self.events.send(NetEvent::PeerDisconnected { peer_id }).await?;
         self.receivers_changed().await?;
-        ensure!(!host_left, "host disconnected");
+        if host_left {
+            ensure!(!intentional, "방장이 방을 닫았습니다");
+            return Err(SessionError::HostLost.into());
+        }
         Ok(())
     }
 
@@ -586,6 +687,7 @@ impl Room {
             }
             ControlMessage::SetVideoPaused { paused } if paused != peer.paused => {
                 peer.paused = paused;
+                peer.delivery.waiting_for_idr = true;
                 self.receivers_changed().await?;
                 if !paused {
                     self.events.send(NetEvent::KeyframeRequested).await?;
@@ -626,14 +728,17 @@ impl Room {
             }
             NetCommand::SendVideoFrame(frame) => {
                 let mut encoded = None;
-                for peer in self.peers.values().filter(|peer| !peer.paused) {
-                    // Reserve the second queue slot for a recovery IDR.
-                    if !frame.is_keyframe() && peer.video.capacity() < 2 {
+                let keyframe = frame.is_keyframe();
+                for peer in self.peers.values_mut().filter(|peer| !peer.paused) {
+                    if !peer.delivery.accepts(keyframe) {
+                        peer.delivery.dropped(Instant::now(), &self.events);
                         continue;
                     }
                     let bytes = encoded.get_or_insert_with(|| frame.encode_to_bytes());
-                    if !bytes.is_empty() {
-                        let _ = peer.video.try_send(bytes.clone());
+                    if bytes.is_empty() || peer.video.try_send((keyframe, bytes.clone())).is_err() {
+                        peer.delivery.dropped(Instant::now(), &self.events);
+                    } else if keyframe {
+                        peer.delivery.waiting_for_idr = false;
                     }
                 }
             }
@@ -677,7 +782,7 @@ async fn run_peer(
     updates: &mpsc::Sender<Update>,
     events: &Events,
     mut outbound: mpsc::Receiver<ControlMessage>,
-    frames: mpsc::Receiver<Bytes>,
+    frames: mpsc::Receiver<(bool, Bytes)>,
 ) -> Result<()> {
     let Link { conn, mut send, recv } = link;
     tokio::select! {
@@ -688,7 +793,7 @@ async fn run_peer(
             }
             Ok(())
         } => result,
-        result = send_video(&conn, frames) => result,
+        result = send_video(&conn, frames, events) => result,
         result = receive_video(&conn, id, events) => result,
         result = receive_audio(&conn, id, events) => result,
     }
@@ -706,19 +811,27 @@ async fn receive_control(
     }
 }
 
-async fn send_video(conn: &Connection, mut frames: mpsc::Receiver<Bytes>) -> Result<()> {
-    while let Some(bytes) = frames.recv().await {
+async fn send_video(
+    conn: &Connection,
+    mut frames: mpsc::Receiver<(bool, Bytes)>,
+    events: &Events,
+) -> Result<()> {
+    let mut delivery = VideoDelivery::default();
+    while let Some((keyframe, bytes)) = frames.recv().await {
+        if !delivery.accepts(keyframe) {
+            delivery.dropped(Instant::now(), events);
+            continue;
+        }
         let Ok(stream) = timeout(FRAME_TIMEOUT, conn.open_uni()).await else {
+            delivery.dropped(Instant::now(), events);
             continue;
         };
         let mut stream = stream?;
         match timeout(FRAME_TIMEOUT, stream.write_chunk(bytes)).await {
-            Ok(Ok(())) => {
-                let _ = stream.finish();
-            }
-            Ok(Err(error)) => debug!(%error, "video stream stopped"),
-            Err(_) => {
+            Ok(Ok(())) if stream.finish().is_ok() => delivery.waiting_for_idr = false,
+            _ => {
                 let _ = stream.reset(0u32.into());
+                delivery.dropped(Instant::now(), events);
             }
         }
     }
@@ -756,6 +869,36 @@ async fn receive_audio(conn: &Connection, id: &PeerId, events: &Events) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn congestion_suppresses_dependent_frames_and_limits_requests() {
+        let (events, mut rx) = mpsc::channel(16);
+        let start = Instant::now();
+        let mut delivery = VideoDelivery::default();
+        assert!(delivery.accepts(false));
+        delivery.dropped(start, &events);
+        assert!(!delivery.accepts(false));
+        assert!(delivery.accepts(true));
+        delivery.dropped(start + Duration::from_millis(499), &events);
+        assert!(matches!(rx.try_recv(), Ok(NetEvent::KeyframeRequested)));
+        assert!(rx.try_recv().is_err());
+        for seconds in 1..=5 {
+            delivery.dropped(start + Duration::from_secs(seconds), &events);
+        }
+        assert!((0..rx.len()).any(|_| matches!(rx.try_recv(), Ok(NetEvent::VideoCongested))));
+    }
+
+    #[tokio::test]
+    async fn leave_cancels_reconnection_during_backoff() {
+        let (commands, mut rx) = mpsc::channel(1);
+        let (events, _events_rx) = mpsc::channel(1);
+        commands.send(NetCommand::LeaveRoom).await.unwrap();
+        let launch = RoomLaunch::Join { nickname: "p".into(), ticket: "unused".into() };
+        let mut delay = Some(Duration::from_secs(4));
+        let next = timeout(Duration::from_secs(1), session_once(launch, &mut rx, &events, &mut delay))
+            .await.unwrap().unwrap();
+        assert!(matches!(next, Some(NetCommand::LeaveRoom)));
+    }
 
     #[tokio::test]
     async fn invalid_invite_returns_to_lobby_before_binding() {

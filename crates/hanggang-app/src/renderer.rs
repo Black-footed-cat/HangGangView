@@ -1,7 +1,11 @@
 //! DirectComposition + D3D11 zero-copy NV12 video renderer.
 //! Renders rounded hardware-decoded video tiles onto a composition swapchain
 //! sitting directly underneath the transparent WebView2 UI child HWND.
-use std::{collections::HashMap, mem::size_of_val, ptr, slice};
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    mem::size_of_val,
+    ptr, slice,
+};
 
 use anyhow::{Context, Result};
 use hanggang_core::domain::TileRect;
@@ -198,6 +202,12 @@ impl DynamicBuffer {
     }
 }
 
+pub fn is_device_lost(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<windows::core::Error>().is_some_and(|error| {
+        matches!(error.code(), DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)
+    })
+}
+
 pub struct D3dRenderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -234,6 +244,7 @@ impl D3dRenderer {
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
             ..Default::default()
@@ -330,6 +341,10 @@ impl D3dRenderer {
         self.planes.clear();
     }
 
+    pub fn dimensions(&self) -> (u32, u32) {
+        self.dimensions
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         if width == 0 || height == 0 || self.dimensions == (width, height) {
             return Ok(());
@@ -382,12 +397,20 @@ impl D3dRenderer {
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             for &(r, tex) in tiles {
                 let key = tex.as_raw() as usize;
-                let planes = self.planes.entry(key).or_insert_with(|| {
-                    nv12_planes(&self.device, tex).map_err(|error| {
-                        tracing::warn!(%error, texture = key, "skipping unsupported NV12 tile");
-                        tex.clone()
-                    })
-                });
+                let planes = match self.planes.entry(key) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let planes = match nv12_planes(&self.device, tex) {
+                            Ok(views) => Ok(views),
+                            Err(error) if is_device_lost(&error) => return Err(error),
+                            Err(error) => {
+                                tracing::warn!(%error, texture = key, "skipping unsupported NV12 tile");
+                                Err(tex.clone())
+                            }
+                        };
+                        entry.insert(planes)
+                    }
+                };
                 let Ok(views) = planes else { continue };
                 let vp = tile_viewport(r);
                 let geometry = [vp.Width, vp.Height, 13.0 * scale_factor, 0.0];
@@ -432,8 +455,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn device_loss_survives_error_context() {
+        for code in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
+            let error = anyhow::Error::from(code.ok().unwrap_err()).context("present");
+            assert!(is_device_lost(&error));
+        }
+        assert!(!is_device_lost(&anyhow::anyhow!("unrelated render error")));
+    }
+
+    #[test]
     fn opposite_edges_snap_independently_at_fractional_dpi() {
-        for scale in [1.0, 1.25, 1.5] {
+        for scale in [1.0_f32, 1.25, 1.5] {
             let left = tile_viewport(TileRect {
                 x: 8.25 * scale,
                 y: 44.25 * scale,

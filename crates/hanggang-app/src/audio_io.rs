@@ -4,9 +4,9 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    thread::{self, JoinHandle},
 };
 
+use crate::worker::Worker;
 use anyhow::Result;
 use hanggang_core::{
     audio_codec::{decode_stereo_i16, encode_stereo_i16, f32_to_i16_interleaved, i16_to_f32_interleaved},
@@ -21,40 +21,16 @@ const FRAMES: usize = 480;
 const SAMPLES: usize = FRAMES * 2;
 const CAPACITY: usize = SAMPLES * 8;
 
-struct Worker {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Result<()>>>,
-}
-
-impl Worker {
-    fn start(name: &str, run: impl FnOnce(&AtomicBool) -> Result<()> + Send + 'static) -> Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let thread = thread::Builder::new().name(name.into()).spawn(move || {
-            wasapi::initialize_mta().ok()?;
-            let result = run(&flag);
-            // The audio interfaces have all been released by run.
-            unsafe { windows::Win32::System::Com::CoUninitialize() };
-            if let Err(error) = &result {
-                tracing::warn!(%error, "audio stream stopped");
-            }
-            result
-        })?;
-        Ok(Self { stop, thread: Some(thread) })
-    }
-
-    fn failed(&self) -> bool {
-        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
-    }
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+fn audio_worker(name: &str, run: impl FnOnce(&AtomicBool) -> Result<()> + Send + 'static) -> Result<Worker> {
+    Worker::start(name, move |stop| {
+        wasapi::initialize_mta().ok()?;
+        let result = run(stop);
+        unsafe { windows::Win32::System::Com::CoUninitialize() };
+        if let Err(error) = &result {
+            tracing::warn!(%error, "audio stream stopped");
         }
-    }
+        result
+    })
 }
 
 fn format() -> WaveFormat {
@@ -65,7 +41,7 @@ pub struct GameAudioCapturer(Worker);
 
 impl GameAudioCapturer {
     pub fn start(target_pid: u32, net_tx: mpsc::Sender<NetCommand>) -> Result<Self> {
-        Worker::start("game-audio", move |stop| {
+        audio_worker("game-audio", move |stop| {
             // wasapi 0.22 activates synchronously. Never fall back to desktop audio.
             let mut client = AudioClient::new_application_loopback_client(target_pid, true)?;
             let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 100_000 };
@@ -77,8 +53,10 @@ impl GameAudioCapturer {
             let mut seq = 0u32;
             client.start_stream()?;
             while !stop.load(Ordering::Acquire) {
-                if event.wait_for_event(40).is_err() {
-                    continue;
+                match event.wait_for_event(40) {
+                    Ok(()) => {}
+                    Err(WasapiError::EventTimeout) => continue,
+                    Err(error) => return Err(error.into()),
                 }
                 while capture.get_next_packet_size()?.unwrap_or(0) > 0 && !stop.load(Ordering::Acquire) {
                     let start = pending.len();
@@ -97,6 +75,9 @@ impl GameAudioCapturer {
                             channels: 2, sample_rate_khz: 48, samples_per_channel: FRAMES as u16, seq,
                             payload: encode_stereo_i16(&f32_to_i16_interleaved(&pcm)).into(),
                         };
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         let _ = net_tx.try_send(NetCommand::SendAudioPacket(packet));
                         seq = seq.wrapping_add(1);
                     }
@@ -108,7 +89,7 @@ impl GameAudioCapturer {
     }
 
     pub fn failed(&self) -> bool {
-        self.0.failed()
+        self.0.finished()
     }
 }
 
@@ -153,12 +134,12 @@ impl SquadAudioMixer {
     pub fn start() -> Result<Self> {
         let tracks = Tracks::default();
         let input = tracks.clone();
-        let worker = Worker::start("squad-mixer", move |stop| render(stop, input))?;
+        let worker = audio_worker("squad-mixer", move |stop| render(stop, input))?;
         Ok(Self { tracks, worker })
     }
 
     pub fn failed(&self) -> bool {
-        self.worker.failed()
+        self.worker.finished()
     }
 
     pub fn push_packet(&self, peer_id: &PeerId, packet: &AudioFramePacket) {

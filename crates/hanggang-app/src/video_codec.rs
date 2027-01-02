@@ -19,7 +19,7 @@ use windows::{
     },
 };
 
-/// Lives outside the event loop, outlasting all worker joins and COM objects.
+/// Balances each Media Foundation startup, including independently retiring workers.
 pub struct MediaFoundation;
 
 impl MediaFoundation {
@@ -538,6 +538,16 @@ impl ParameterSets {
     }
 }
 
+pub fn fallback_preset(preset: StreamPreset) -> Option<StreamPreset> {
+    use StreamPreset::*;
+    match preset {
+        P1440Fps60 => Some(P1080Fps60),
+        P1080Fps60 => Some(P720Fps60),
+        P1080Fps30 | P720Fps60 => Some(P720Fps30),
+        P720Fps30 => None,
+    }
+}
+
 pub struct VideoEncoder {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -547,6 +557,8 @@ pub struct VideoEncoder {
     parameters: ParameterSets,
     ready: VecDeque<VideoFramePacket>,
     force: bool,
+    discard_inter_frames: bool,
+    oversize_streak: u8,
     in_flight: usize,
     seq: u32,
     last_preview: Option<ID3D11Texture2D>,
@@ -560,7 +572,7 @@ impl VideoEncoder {
         Ok(Self {
             device: device.clone(), context: context.clone(), transform, parameters,
             scaler: None, staging: None, ready: VecDeque::new(), force: true, in_flight: 0, seq: 0,
-            last_preview: None,
+            discard_inter_frames: false, oversize_streak: 0, last_preview: None,
         })
     }
 
@@ -572,8 +584,12 @@ impl VideoEncoder {
         self.force
     }
 
-    pub fn preview_texture(&self) -> Option<ID3D11Texture2D> {
-        self.last_preview.clone()
+    pub fn needs_lower_preset(&self) -> bool {
+        self.oversize_streak >= 3
+    }
+
+    pub fn take_preview(&mut self) -> Option<ID3D11Texture2D> {
+        self.last_preview.take()
     }
 
     fn input(&mut self, texture: &ID3D11Texture2D) -> Result<IMFSample> {
@@ -653,10 +669,24 @@ impl VideoEncoder {
             self.in_flight = self.in_flight.saturating_sub(1);
             let time = unsafe { sample.GetSampleTime()? };
             let (flags, payload) = read_buffer(&sample, |bytes| Ok(self.parameters.packet(bytes)))?;
-            ensure!(payload.len() <= MAX_VIDEO_PAYLOAD, "oversized access unit");
+            if payload.len() > MAX_VIDEO_PAYLOAD {
+                self.oversize_streak = self.oversize_streak.saturating_add(1);
+                if self.needs_lower_preset() {
+                    bail!("repeated oversized access unit");
+                }
+                tracing::warn!(bytes = payload.len(), "dropping oversized H.264 access unit");
+                self.discard_inter_frames = true;
+                self.request_keyframe();
+                return Ok(None);
+            }
             if flags & VideoFramePacket::KEYFRAME != 0 {
                 self.force = false;
+                self.discard_inter_frames = false;
+            } else if self.discard_inter_frames {
+                // Queued inter-frames can still reference a dropped access unit.
+                continue;
             }
+            self.oversize_streak = 0;
             self.ready.push_back(VideoFramePacket {
                 width: preset.width() as u16, height: preset.height() as u16, flags,
                 seq: self.seq, timestamp_us: time.max(0) as u64 / 10, payload,
@@ -682,6 +712,9 @@ pub struct VideoDecoder {
 }
 
 impl VideoDecoder {
+    // Allow the full startup burst (200 ms at 60 fps) while the MFT grants input credit.
+    pub const INPUT_CAPACITY: usize = 12;
+
     pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, preset: StreamPreset,
                cpu: bool) -> Result<Self> {
         Ok(Self {
@@ -705,7 +738,7 @@ impl VideoDecoder {
             return Ok(None);
         }
         ensure!(idr || self.next_seq == Some(packet.seq), "missing video frame");
-        ensure!(self.pending.len() < 8, "decoder backlog");
+        ensure!(self.pending.len() < Self::INPUT_CAPACITY, "decoder backlog");
         self.next_seq = Some(packet.seq.wrapping_add(1));
         self.pending.push_back(packet.clone());
         self.poll()
@@ -784,6 +817,16 @@ impl VideoDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_preserves_frame_rate_until_the_last_step() {
+        use StreamPreset::*;
+        assert_eq!(fallback_preset(P1440Fps60), Some(P1080Fps60));
+        assert_eq!(fallback_preset(P1080Fps60), Some(P720Fps60));
+        assert_eq!(fallback_preset(P720Fps60), Some(P720Fps30));
+        assert_eq!(fallback_preset(P1080Fps30), Some(P720Fps30));
+        assert_eq!(fallback_preset(P720Fps30), None);
+    }
 
     #[test]
     fn aspect_fit_centers_on_even_coordinates() {

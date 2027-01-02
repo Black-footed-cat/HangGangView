@@ -1,26 +1,28 @@
 <!DOCTYPE html>
-<html lang="ko">
+<html lang="ko" class="native-transparent">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>HangGangView v2 — Obsidian Studio</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" />
 <style>
   @font-face {
     font-family: "Pretendard";
-    src: url("fonts/Pretendard-Regular.ttf") format("truetype");
+    src: url("fonts/Pretendard-Regular.ttf") format("truetype"),
+         url("../assets/fonts/Pretendard-Regular.ttf") format("truetype");
     font-weight: 400;
     font-display: swap;
   }
   @font-face {
     font-family: "Pretendard";
-    src: url("fonts/Pretendard-Medium.ttf") format("truetype");
+    src: url("fonts/Pretendard-Medium.ttf") format("truetype"),
+         url("../assets/fonts/Pretendard-Medium.ttf") format("truetype");
     font-weight: 500;
     font-display: swap;
   }
   @font-face {
     font-family: "Pretendard";
-    src: url("fonts/Pretendard-SemiBold.ttf") format("truetype");
+    src: url("fonts/Pretendard-SemiBold.ttf") format("truetype"),
+         url("../assets/fonts/Pretendard-SemiBold.ttf") format("truetype");
     font-weight: 600 700;
     font-display: swap;
   }
@@ -54,7 +56,7 @@
     --amber: #f5b971;
     --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
     --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-    --font: "Pretendard Variable", "Pretendard", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font: "Pretendard", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     --mono: "JetBrains Mono", "Cascadia Mono", "Consolas", ui-monospace, monospace;
   }
 
@@ -68,7 +70,12 @@
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }
-  body.native-transparent { background: transparent; }
+  html.native-transparent,
+  html.native-transparent body,
+  html.native-transparent .app-shell {
+    background: transparent !important;
+  }
+  input { user-select: text; -webkit-user-select: text; }
 
   /* Standalone browser preview frame (hidden in real WebView2) */
   body.demo-mode {
@@ -106,7 +113,6 @@
     transition: width 280ms var(--ease-spring), height 280ms var(--ease-spring),
                 border-radius 280ms var(--ease-spring), opacity 180ms ease;
   }
-  body.native-transparent .app-shell { background: transparent; }
   body.demo-mode .app-shell {
     width: min(1220px, calc(100vw - 36px));
     height: min(740px, calc(100vh - 88px));
@@ -169,6 +175,12 @@
     font-variant-numeric: tabular-nums; white-space: nowrap;
   }
   .tb-status.live { color: var(--ink-dim); }
+  .tb-status.squad { min-width: 0; }
+  .tb-squad-name, .seat-name, .squad-name, .peer-name, .mixer-name, .source-exe, .pip-peer-btn {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .seat-name { max-width: calc(100% - 12px); }
+  .peer-pill { max-width: calc(100% - 20px); }
   .tb-status .sub { color: var(--muted); font-family: var(--mono); font-size: 11px; }
 
   .tb-actions { display: flex; align-items: center; gap: 3px; padding-right: 6px; }
@@ -185,6 +197,17 @@
   .ghost-btn.danger:hover { background: var(--coral-soft); color: var(--coral-ink); }
   .ghost-btn.icon-only { padding: 0; width: 30px; justify-content: center; }
 
+  /* Keep both state icons mounted so button focus and pointer capture survive changes. */
+  :is(#btnCopy, [data-copy-seat]):not(.copied) > svg:nth-of-type(2),
+  :is(#btnCopy, [data-copy-seat]).copied > svg:first-of-type,
+  :is([data-mute], [data-mx-mute]):not(.muted) > svg:nth-of-type(2),
+  :is([data-mute], [data-mx-mute]).muted > svg:first-of-type,
+  :is([data-pause], [data-mx-pause]):not(.paused) > svg:nth-of-type(2),
+  :is([data-pause], [data-mx-pause]).paused > svg:first-of-type,
+  .tile:not(.focused) [data-focus] > svg:nth-of-type(2),
+  .tile.focused [data-focus] > svg:first-of-type,
+  #dockAudio.mint > svg:nth-of-type(2), #dockAudio:not(.mint) > svg:first-of-type { display: none; }
+
   .win-controls { display: flex; height: 100%; }
   .win-btn {
     width: 44px; height: 100%; border: 0; background: transparent;
@@ -193,6 +216,7 @@
   }
   .win-btn:hover { background: rgba(245, 247, 250, 0.07); color: var(--ink); }
   .win-btn.close:hover { background: rgba(224, 49, 55, 0.85); color: #fff; }
+  .win-btn:not(.maximized) .restore-icon, .win-btn.maximized svg:first-child { display: none; }
 
   /* Workspace container */
   .workspace {
@@ -211,7 +235,7 @@
   /* ==================== LOBBY (SAVED SQUADS HUB) ==================== */
   .lobby-wrap {
     position: relative; z-index: 1; flex: 1;
-    display: grid; place-items: center; padding: 24px;
+    display: grid; place-items: center; padding: 24px; overflow-y: auto;
   }
   .lobby-card {
     width: min(500px, 100%);
@@ -255,9 +279,9 @@
     font-size: 11.5px; font-weight: 500; color: var(--muted);
     padding: 0 4px; display: flex; justify-content: space-between; align-items: center;
   }
-  .squad-list { display: flex; flex-direction: column; gap: 7px; }
+  .squad-list { display: flex; flex-direction: column; gap: 7px; max-height: 220px; overflow-y: auto; }
   .squad-row {
-    width: 100%; border: 1px solid var(--hairline); border-radius: 15px;
+    width: 100%; flex-shrink: 0; border: 1px solid var(--hairline); border-radius: 15px;
     background: rgba(245, 247, 250, 0.025);
     padding: 13px 15px; display: flex; align-items: center; gap: 13px;
     cursor: pointer; text-align: left; color: var(--ink); font-family: var(--font);
@@ -269,6 +293,8 @@
     transform: translateY(-1px);
   }
   .squad-row:active { transform: scale(0.99); }
+  .squad-delete { color: var(--muted); font-size: 16px; }
+  .squad-delete:hover { color: var(--coral-ink); background: var(--coral-soft); }
   .squad-badge {
     width: 38px; height: 38px; border-radius: 11px; flex-shrink: 0;
     background: var(--raised); border: 1px solid var(--hairline);
@@ -286,12 +312,14 @@
   .squad-go {
     display: inline-flex; align-items: center; gap: 5px;
     font-size: 12px; font-weight: 500; color: var(--secondary);
+    background: transparent; border: 0; font-family: var(--font); cursor: pointer;
     padding: 5px 10px; border-radius: 8px;
     transition: color 140ms ease, background 140ms ease;
   }
   .squad-row:hover .squad-go { color: var(--ink); background: rgba(245, 247, 250, 0.08); }
 
   .lobby-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+  .lobby-actions .code-input { grid-column: 1 / -1; font-family: var(--font); }
   .btn-primary {
     height: 44px; border-radius: 13px; border: 0;
     background: var(--ink); color: var(--dark-ink);
@@ -360,6 +388,7 @@
     border-color: var(--hairline-strong);
     color: var(--ink); transform: translateY(-2px);
   }
+  .seat-card.empty.copied { color: var(--mint); }
   .seat-avatar {
     width: 40px; height: 40px; border-radius: 50%;
     background: var(--raised); border: 1px solid var(--hairline-strong);
@@ -482,6 +511,13 @@
   .app-shell.pip-mode .ping-hint { display: none; }
 
   /* ==================== TACTICAL PING OVERLAY ==================== */
+  .ping-layer { position: absolute; inset: 0; pointer-events: none; z-index: 12; }
+  .ping-toast {
+    position: absolute; top: 52px; left: 50%; transform: translateX(-50%); z-index: 35;
+    max-width: calc(100% - 32px); padding: 8px 14px; border-radius: 11px;
+    border-color: var(--coral-border); pointer-events: none; font-size: 12.5px;
+    overflow-wrap: anywhere;
+  }
   .ping-marker {
     position: absolute; z-index: 12; pointer-events: none;
     transform: translate(-50%, -50%);
@@ -529,9 +565,11 @@
     border: 1px solid var(--hairline-strong);
     box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
     background: #0e1118;
-    animation: cardIn 220ms var(--ease-spring);
+    animation: previewIn 220ms var(--ease-spring);
   }
+  @keyframes previewIn { from { opacity: 0; } to { opacity: 1; } }
   body.native-transparent .self-preview { background: transparent; }
+  body.native-transparent #selfCanvas { display: none; }
   .app-shell.pip-mode .self-preview { display: none; }
   .self-preview canvas { width: 100%; height: 100%; display: block; }
 
@@ -581,7 +619,7 @@
     position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
     z-index: 25; display: flex; flex-direction: column; align-items: center; gap: 10px;
   }
-  .app-shell.pip-mode .dock-anchor { display: none; }
+  .app-shell.pip-mode .dock-anchor, .dock-anchor.dock-hidden { display: none; }
 
   .dock {
     height: 54px; padding: 7px; border-radius: 18px;
@@ -643,6 +681,12 @@
   .mixer-top .pct { font-family: var(--mono); font-size: 11px; color: var(--secondary); font-variant-numeric: tabular-nums; }
   .mixer-bot { display: flex; align-items: center; gap: 6px; }
   .mixer-bot .vol-range { flex: 1; width: auto; }
+  @media (max-width: 780px) {
+    .dock-btn { padding: 0 8px; }
+    .dock-btn .source-name { max-width: 96px; }
+    .mixer-slot { width: 150px; }
+    .mixer-bot .vol-range { min-width: 0; }
+  }
 
   /* ==================== POPOVERS (SOURCE THUMBNAILS & QUALITY) ==================== */
   .popover {
@@ -661,8 +705,11 @@
 
   /* Visual Window Picker Grid */
   .source-grid {
-    width: 468px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+    width: 468px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+    grid-auto-rows: max-content; max-height: min(460px, calc(100vh - 208px)); overflow-y: auto;
   }
+  body.demo-mode .source-grid { max-height: min(460px, calc(100vh - 296px)); }
+  .source-empty { padding: 28px 0; text-align: center; color: var(--secondary); }
   .source-card {
     border-radius: 13px; overflow: hidden; cursor: pointer;
     background: rgba(245, 247, 250, 0.03);
@@ -676,6 +723,10 @@
     position: relative; width: 100%; aspect-ratio: 16 / 9; background: #0c0e14; overflow: hidden;
   }
   .source-thumb canvas { width: 100%; height: 100%; display: block; }
+  .win-thumb[hidden] + .thumb-fallback {
+    position: absolute; inset: 0; display: grid; place-items: center; color: var(--secondary);
+  }
+  .win-thumb:not([hidden]) + .thumb-fallback { display: none; }
   .source-tag {
     position: absolute; top: 8px; left: 8px;
     padding: 4px 9px; border-radius: 999px;
@@ -721,19 +772,24 @@
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     opacity: 0; transition: opacity 160ms ease; pointer-events: auto;
   }
-  .app-shell.pip-mode:hover .pip-bar, .app-shell.pip-mode .pip-bar.show { opacity: 1; }
-  .pip-peers { display: flex; align-items: center; gap: 4px; }
+  .app-shell.pip-mode:hover .pip-bar, .pip-bar:focus-within { opacity: 1; }
+  .pip-peers { display: flex; align-items: center; gap: 4px; min-width: 0; }
   .pip-peer-btn {
     padding: 5px 10px; border-radius: 7px; border: 0;
     background: transparent; color: var(--secondary); font-family: var(--font);
     font-size: 11.5px; font-weight: 500; cursor: pointer;
   }
   .pip-peer-btn.active { background: rgba(245, 247, 250, 0.14); color: var(--ink); }
-  .pip-right { display: flex; align-items: center; gap: 8px; }
+  .pip-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  @media (max-width: 390px) {
+    .pip-peer-btn { padding: 5px 3px; }
+    .pip-opacity-label { display: none; }
+  }
   .pip-opacity-label { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  [hidden], .hidden { display: none !important; }
 </style>
 </head>
-<body class="demo-mode">
+<body>
 
 <!-- Standalone Preview Controls (stripped/hidden inside real WebView2) -->
 <div class="demo-switcher" id="demoSwitcher">
@@ -758,6 +814,7 @@
         </button>
         <button class="win-btn" data-action="maximize" title="최대화">
           <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><rect x="1.5" y="1.5" width="8" height="8" rx="1.2" stroke="currentColor" stroke-width="1.15"/></svg>
+          <svg class="restore-icon" width="11" height="11" viewBox="0 0 11 11" fill="none" stroke="currentColor" stroke-width="1.15"><rect x="1" y="3.5" width="6.5" height="6.5" rx="1"/><path d="M3.5 2.5V1H10V7.5H8.5"/></svg>
         </button>
         <button class="win-btn close" data-action="close" title="닫기">
           <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M1.8 1.8L9.2 9.2M9.2 1.8L1.8 9.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
@@ -769,31 +826,33 @@
   <main class="workspace" id="workspace">
     <div class="ambient-glow" id="ambientGlow"></div>
     <div class="error-banner" id="errorBanner" title="클릭하여 닫기"></div>
+    <div class="ping-toast glass" id="pingToast" role="status" hidden></div>
     <div id="stageRoot" style="display:flex;flex:1;min-height:0;width:100%;position:relative;z-index:1;"></div>
 
     <!-- Self-Preview Floating Mini Card -->
-    <div class="self-preview" id="selfPreview" style="display:none;">
+    <div class="self-preview" id="selfPreview" hidden>
       <canvas id="selfCanvas" width="320" height="180"></canvas>
+      <div class="ping-layer"></div>
       <div class="self-preview-bar">
         <span class="left"><span class="dot coral pulse"></span>내 화면</span>
-        <span class="right" id="selfStats">1440p60 · 13.8M</span>
+        <span class="right tb-bitrate" id="selfStats"></span>
       </div>
     </div>
 
     <!-- Mini-PIP Hover Bar -->
     <div class="pip-overlay">
-      <div class="pip-bar show" id="pipBar">
+      <div class="pip-bar" id="pipBar">
         <div class="pip-peers" id="pipPeers"></div>
         <div class="pip-right">
           <span class="pip-opacity-label" id="pipOpLabel">95%</span>
-          <input class="vol-range" id="pipOpRange" type="range" min="45" max="100" value="95" style="width:52px;" />
+          <input class="vol-range" id="pipOpRange" type="range" min="45" max="100" value="95" title="HUD 불투명도" aria-label="HUD 불투명도" style="width:52px;" />
           <button class="ghost-btn" id="pipExitBtn" style="height:28px;padding:0 10px;font-size:11.5px;">전체 복귀</button>
         </div>
       </div>
     </div>
 
     <!-- Floating Glass Capsule Dock + Popovers -->
-    <div class="dock-anchor" id="dockAnchor" style="display:none;">
+    <div class="dock-anchor dock-hidden" id="dockAnchor">
       <div id="popoverSlot"></div>
       <div class="dock glass" id="dockBar"></div>
     </div>
@@ -813,8 +872,11 @@
   // Detect native wry WebView2 host vs standalone browser preview
   const isNative = Boolean(window.ipc && typeof window.ipc.postMessage === "function");
   if (isNative) {
-    document.body.classList.remove("demo-mode");
+    document.documentElement.classList.add("native-transparent");
     document.body.classList.add("native-transparent");
+  } else {
+    document.documentElement.classList.remove("native-transparent");
+    document.body.classList.add("demo-mode");
   }
 
   function postAction(type, payload = {}) {
@@ -847,6 +909,7 @@
   };
 
   const PRESETS = [
+    { id: "P720Fps30", label: "720p · 30", rate: "2.5 Mbps", short: "720p30", tag: "저사양/절전" },
     { id: "P720Fps60", label: "720p · 60", rate: "4.5 Mbps", short: "720p60" },
     { id: "P1080Fps30", label: "1080p · 30", rate: "5.0 Mbps", short: "1080p30" },
     { id: "P1080Fps60", label: "1080p · 60", rate: "8.5 Mbps", short: "1080p60", tag: "추천" },
@@ -855,26 +918,41 @@
 
   // Application state (hydrated by Rust in WebView2, or interactive demo in browser)
   const state = {
-    mode: isNative ? "lobby" : "room", // lobby | connecting | room
+    mode: "lobby", // lobby | connecting | room
+    selfId: "",
+    isMaximized: false,
     error: "",
-    squadName: "타르코프 고정팟",
-    nickname: "병인",
-    savedSquads: [
-      { id: "sq-1", name: "타르코프 고정팟", role: "방장", membersOnline: 3, lastUsed: "방금 전", live: true },
-      { id: "sq-2", name: "주말 배그 스쿼드", role: "팀원", membersOnline: 0, lastUsed: "어제", live: false },
-    ],
-    joinDrawerOpen: false,
-    live: true,
-    preset: "P1440Fps60",
-    bitrateMbps: "13.8",
+    squadName: "",
+    nickname: "",
+    savedSquads: [],
+    live: false,
+    preset: "P1080Fps60",
+    bitrateMbps: "0.0",
     gameAudio: true,
     selfPreview: true,
     copied: false,
     dockMode: "share", // share | source | quality | mixer
     focusedPeerId: null,
     pipMode: false,
-    pipPeerId: "minsu",
+    pipPeerId: null,
     pipOpacity: 95,
+    selectedWindowId: 0,
+    windows: [],
+    peers: [],
+  };
+
+  if (!isNative) Object.assign(state, {
+    mode: "room",
+    selfId: "demo-self",
+    squadName: "타르코프 고정팟",
+    nickname: "병인",
+    savedSquads: [
+      { id: "sq-1", name: "타르코프 고정팟", role: "방장", membersOnline: 3, lastUsed: "방금 전", live: true },
+      { id: "sq-2", name: "주말 배그 스쿼드", role: "팀원", membersOnline: 0, lastUsed: "어제", live: false },
+    ],
+    live: true,
+    preset: "P1440Fps60",
+    bitrateMbps: "13.8",
     selectedWindowId: 1,
     windows: [
       { id: 1, title: "EscapeFromTarkov", exe: "EscapeFromTarkov.exe", game: true, theme: "customs" },
@@ -887,11 +965,10 @@
       { id: "jihun", name: "지훈", rtt: 15, fps: 60, res: "1080p", volume: 100, muted: false, paused: false, videoLive: true, theme: "streets" },
       { id: "hyunwoo", name: "현우", rtt: 19, fps: 60, res: "1440p", volume: 55, muted: false, paused: false, videoLive: true, theme: "labs" },
     ],
-    pings: [], // { id, peerId, nx, ny, author }
-  };
+  });
 
   function currentPreset() {
-    return PRESETS.find(p => p.id === state.preset) || PRESETS[2];
+    return PRESETS.find(p => p.id === state.preset) || PRESETS.find(p => p.id === "P1080Fps60");
   }
 
   function paintScene(canvas, theme, t = 0) {
@@ -967,89 +1044,221 @@
     ctx.fillStyle = v; ctx.fillRect(0, 0, w, h);
   }
 
-  function firePing(peerId, nx, ny, author = state.nickname) {
-    const id = Date.now() + Math.random();
-    state.pings.push({ id, peerId, nx, ny, author });
-    postAction("ping", { peerId, nx, ny });
-    mountPingEl({ id, peerId, nx, ny, author });
-    setTimeout(() => {
-      state.pings = state.pings.filter(p => p.id !== id);
-      const el = document.querySelector(`[data-ping-id="${id}"]`);
-      if (el) el.remove();
-    }, 2550);
+  const byId = id => document.getElementById(id);
+  const root = byId("stageRoot");
+  const preview = byId("selfPreview");
+  let thumbCache = Object.create(null);
+  let tiles = new Map();
+  let tracks = new Map();
+  let activeSliderPeerId = null;
+  let lastSelectSourceRequest = 0;
+
+  function escHtml(s) {
+    return String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
   }
 
-  function mountPingEl(ping) {
-    const tile = document.querySelector(`.tile[data-peer-id="${ping.peerId}"]`);
-    if (!tile) return;
-    const el = document.createElement("div");
-    el.className = "ping-marker";
-    el.dataset.pingId = ping.id;
-    el.style.left = `${(ping.nx * 100).toFixed(2)}%`;
-    el.style.top = `${(ping.ny * 100).toFixed(2)}%`;
-    el.innerHTML = `<div class="ping-ring"></div><div class="ping-core"></div><div class="ping-tag">${ping.author}</div>`;
-    tile.appendChild(el);
+  // Only parse markup for new nodes. Keep even the text nodes stable on telemetry ticks.
+  function element(markup) {
+    const template = document.createElement("template");
+    template.innerHTML = markup.trim();
+    return template.content.firstElementChild;
+  }
+
+  function setText(el, value) {
+    const text = String(value ?? "");
+    if (!el.firstChild) el.appendChild(document.createTextNode(text));
+    else if (el.firstChild.data !== text) el.firstChild.data = text;
+  }
+
+  // IDs stay in DOM properties and maps, never in selectors or inline handlers.
+  function syncRows(parent, items, create, update) {
+    const keys = new Set(items.map(item => String(item.id)));
+    const rows = new Map();
+    for (const child of Array.from(parent.children)) {
+      if (keys.has(child.dataset.key)) rows.set(child.dataset.key, child);
+      else child.remove();
+    }
+    items.forEach((item, index) => {
+      const key = String(item.id);
+      let row = rows.get(key);
+      if (!row) {
+        row = create(item);
+        row.dataset.key = key;
+        rows.set(key, row);
+      }
+      if (parent.children[index] !== row) parent.insertBefore(row, parent.children[index] || null);
+      update(row, item);
+    });
+    return rows;
+  }
+
+  function renderBitrate() {
+    const label = `${currentPreset().short} · ${state.bitrateMbps}M`;
+    document.querySelectorAll(".tb-bitrate").forEach(el => setText(el, label));
+  }
+
+  function renderPeerStats(peer) {
+    const tile = tiles.get(peer.id);
+    if (tile) {
+      setText(tile.querySelector(".tile-stats"), `${peer.fps}fps · ${peer.rtt}ms`);
+      setText(tile.querySelector(".peer-res"), peer.res);
+      tile.querySelector(".tile-waiting").classList.toggle("hidden", peer.ready !== false);
+    } else if (waitingSlots.has(peer.id)) {
+      setText(waitingSlots.get(peer.id), `${peer.rtt}ms`);
+    }
+  }
+
+  function updateTelemetry(telemetry) {
+    state.bitrateMbps = telemetry.bitrateMbps;
+    if (state.mode === "room") renderBitrate();
+    for (const { id, rtt, fps, res, ready } of telemetry.peers) {
+      const peer = state.peers.find(p => p.id === id);
+      if (!peer) continue;
+      Object.assign(peer, { rtt, fps, res, ready });
+      renderPeerStats(peer);
+    }
+  }
+
+  let lastPingAt = -Infinity;
+  let toastTimer;
+  const markers = new Map();
+
+  function sendPing(peerId, nx, ny) {
+    const now = performance.now();
+    if (now - lastPingAt < 250) return;
+    lastPingAt = now;
+    displayPing(peerId, nx, ny, state.nickname || "나");
+    postAction("ping", { peerId, nx, ny });
+  }
+
+  function removeMarker(marker) {
+    clearTimeout(markers.get(marker));
+    markers.delete(marker);
+    marker.remove();
+  }
+
+  function displayPing(peerId, nx, ny, author) {
+    if (state.mode !== "room" || !Number.isFinite(nx) || !Number.isFinite(ny)) return;
+    const self = peerId === state.selfId;
+    if (self && preview.hidden) {
+      const toast = byId("pingToast");
+      toast.textContent = `${author}님이 내 화면을 핑했습니다`;
+      toast.hidden = false;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toast.hidden = true; }, 2500);
+      return;
+    }
+    const layer = (self ? preview : tiles.get(peerId))?.querySelector(".ping-layer");
+    if (!layer) return;
+    if (markers.size >= 8) removeMarker(markers.keys().next().value);
+    const marker = element(`
+      <div class="ping-marker">
+        <div class="ping-ring"></div><div class="ping-core"></div><div class="ping-tag">${escHtml(author)}</div>
+      </div>
+    `);
+    marker.style.left = `${Math.max(0, Math.min(1, nx)) * 100}%`;
+    marker.style.top = `${Math.max(0, Math.min(1, ny)) * 100}%`;
+    layer.appendChild(marker);
+    markers.set(marker, setTimeout(() => removeMarker(marker), 2500));
+  }
+
+  let copyTimer;
+  function copyInvite() {
+    if (isNative) return postAction("copyInvite");
+    state.copied = true;
+    render();
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => { state.copied = false; render(); }, 2000);
+  }
+
+  function togglePip(enabled) {
+    if (isNative) return postAction("togglePip", { enabled });
+    state.pipMode = enabled;
+    render();
+  }
+
+  function leave() {
+    if (isNative) return postAction("leave");
+    state.mode = "lobby";
+    state.pipMode = false;
+    state.focusedPeerId = null;
+    state.copied = false;
+    render();
   }
 
   function renderTitlebar() {
-    const left = document.getElementById("tbLeft");
-    const acts = document.getElementById("tbActions");
-    const p = currentPreset();
-    if (state.mode === "lobby") {
-      left.innerHTML = `<div class="brand">${ICONS.brand}<span class="brand-name">HangGangView</span></div>`;
-      acts.innerHTML = "";
-      return;
+    const left = byId("tbLeft");
+    const actions = byId("tbActions");
+    if (!left.firstChild) {
+      left.append(
+        element(`<div class="brand">${ICONS.brand}<span class="brand-name">HangGangView</span></div>`),
+        element(`<span class="tb-sep"></span>`),
+        element(`<div class="tb-status squad"><span class="dot mint"></span><span class="tb-squad-name"></span></div>`),
+        element(`<span class="tb-sep"></span>`),
+        element(`<div class="tb-status live"><span class="dot coral pulse"></span><span>공유 중</span><span class="sub tb-bitrate"></span></div>`)
+      );
+      actions.append(
+        element(`<button class="ghost-btn icon-only" id="btnPip" title="항상 위 미니 PIP (F10)">${ICONS.pip}</button>`),
+        element(`<button class="ghost-btn" id="btnCopy">${ICONS.copy}${ICONS.check}<span></span></button>`),
+        element(`<button class="ghost-btn danger" id="btnLeave">${ICONS.leave}<span>나가기</span></button>`)
+      );
+      byId("btnPip").onclick = () => togglePip(true);
+      byId("btnCopy").onclick = copyInvite;
+      byId("btnLeave").onclick = leave;
     }
-    const members = 1 + state.peers.length;
-    left.innerHTML = `
-      <div class="brand">${ICONS.brand}<span class="brand-name">HangGangView</span></div>
-      <span class="tb-sep"></span>
-      <div class="tb-status"><span class="dot mint"></span><span>${state.squadName} · ${members} / 4</span></div>
-      ${state.live ? `
-        <span class="tb-sep"></span>
-        <div class="tb-status live"><span class="dot coral pulse"></span><span>공유 중</span><span class="sub">${p.short} · ${state.bitrateMbps}M</span></div>
-      ` : ""}
-    `;
-    acts.innerHTML = `
-      <button class="ghost-btn icon-only" id="btnPip" title="항상 위 미니 PIP (F10)">${ICONS.pip}</button>
-      <button class="ghost-btn ${state.copied ? "copied" : ""}" id="btnCopy">
-        ${state.copied ? ICONS.check : ICONS.copy}<span>${state.copied ? "복사됨" : "초대 복사"}</span>
-      </button>
-      <button class="ghost-btn danger" id="btnLeave">${ICONS.leave}<span>나가기</span></button>
-    `;
-    document.getElementById("btnPip").onclick = () => {
-      state.pipMode = !state.pipMode;
-      render();
-      postAction("togglePip", { enabled: state.pipMode });
-    };
-    document.getElementById("btnCopy").onclick = () => {
-      state.copied = true; renderTitlebar(); postAction("copyInvite");
-      setTimeout(() => { state.copied = false; renderTitlebar(); }, 2200);
-    };
-    document.getElementById("btnLeave").onclick = () => {
-      state.mode = "lobby"; state.dockMode = "share"; state.pipMode = false;
-      render(); postAction("leave");
-    };
+    const maximize = document.querySelector('[data-action="maximize"]');
+    maximize.classList.toggle("maximized", state.isMaximized);
+    maximize.title = state.isMaximized ? "이전 크기로 복원" : "최대화";
+    const room = state.mode === "room";
+    actions.hidden = !room;
+    const squad = left.querySelector(".squad");
+    const live = left.querySelector(".live");
+    squad.hidden = squad.previousElementSibling.hidden = !room;
+    live.hidden = live.previousElementSibling.hidden = !room || !state.live;
+    if (!room) return;
+    setText(squad.querySelector(".tb-squad-name"), `${state.squadName} · ${1 + state.peers.length} / 4`);
+    const copy = byId("btnCopy");
+    copy.classList.toggle("copied", state.copied);
+    setText(copy.querySelector("span"), state.copied ? "복사됨" : "초대 복사");
+    renderBitrate();
   }
 
-  function renderLobby() {
-    const root = document.getElementById("stageRoot");
-    if (state.mode === "connecting") {
-      root.innerHTML = `
-        <div class="lobby-wrap">
-          <section class="lobby-card glass" style="align-items:center;text-align:center;gap:20px;max-width:360px;">
-            <div style="display:flex;align-items:center;gap:10px;font-size:15px;font-weight:600;">
-              <span class="dot mint pulse"></span><span>스쿼드 연결 중…</span>
-            </div>
-            <button class="btn-tonal" id="btnCancelConn" style="width:100%;">취소</button>
-          </section>
+  function createSquadRow({ id }) {
+    const row = element(`
+      <div class="squad-row">
+        <div class="squad-badge"></div>
+        <div class="squad-meta">
+          <div class="squad-name"></div>
+          <div class="squad-sub">
+            <span class="dot"></span><span class="squad-status"></span><span>·</span><span class="squad-role"></span>
+          </div>
         </div>
-      `;
-      document.getElementById("btnCancelConn").onclick = () => postAction("leave");
-      return;
-    }
-    const initChar = (state.nickname.trim()[0] || "?").toUpperCase();
-    root.innerHTML = `
+        <button class="squad-go">입장 ${ICONS.arrow}</button>
+        <button class="mini-icon-btn squad-delete" title="저장된 스쿼드 삭제" aria-label="저장된 스쿼드 삭제">×</button>
+      </div>
+    `);
+    row.dataset.squad = id;
+    row.onclick = () => {
+      if (isNative) return postAction("rejoinSquad", { id });
+      state.squadName = row.querySelector(".squad-name").textContent;
+      state.mode = "room";
+      state.peers.forEach(p => { p.videoLive = true; p.paused = false; });
+      render();
+    };
+    const del = row.querySelector(".squad-delete");
+    del.dataset.deleteSquad = id;
+    del.onclick = e => {
+      e.stopPropagation();
+      if (isNative) return postAction("deleteSquad", { id });
+      state.savedSquads = state.savedSquads.filter(s => s.id !== id);
+      renderLobby();
+    };
+    return row;
+  }
+
+  function mountLobby() {
+    root.replaceChildren(element(`
       <div class="lobby-wrap">
         <section class="lobby-card glass">
           <div class="lobby-head">
@@ -1058,221 +1267,171 @@
               <h1 class="lobby-title">HangGangView</h1>
             </div>
             <label class="nick-pill" title="닉네임 변경">
-              <span class="nick-avatar">${initChar}</span>
-              <input class="nick-input" id="nickInput" maxlength="16" value="${state.nickname}" />
+              <span class="nick-avatar"></span>
+              <input class="nick-input" id="nickInput" maxlength="24" />
             </label>
           </div>
-
           <div class="squad-section">
-            <div class="section-label">
-              <span>저장된 스쿼드</span>
-              <span>원클릭 재접속</span>
-            </div>
-            <div class="squad-list">
-              ${state.savedSquads.map(s => `
-                <button class="squad-row ${s.live ? "live" : ""}" data-squad="${s.id}">
-                  <div class="squad-badge">${s.name[0]}</div>
-                  <div class="squad-meta">
-                    <div class="squad-name">${s.name}</div>
-                    <div class="squad-sub">
-                      <span class="dot ${s.live ? "mint" : ""}"></span>
-                      <span>${s.live ? `${s.membersOnline}명 접속 중` : s.lastUsed}</span>
-                      <span>·</span>
-                      <span>${s.role}</span>
-                    </div>
-                  </div>
-                  <span class="squad-go">입장 ${ICONS.arrow}</span>
-                </button>
-              `).join("")}
-            </div>
+            <div class="section-label"><span>저장된 스쿼드</span><span>원클릭 재접속</span></div>
+            <div class="squad-list"></div>
           </div>
-
           <div class="lobby-actions">
-            <button class="btn-primary" id="btnHostNew">${ICONS.plus}<span>새 스쿼드 만들기</span></button>
+            <input class="code-input" id="squadNameInput" placeholder="스쿼드 이름 (선택)" maxlength="24" />
+            <button class="btn-primary" id="btnHostNew">${ICONS.plus}<span>새 스쿼드 방 열기</span></button>
             <button class="btn-tonal" id="btnToggleJoin"><span>초대 코드로 합류</span></button>
           </div>
-
-          <div class="join-drawer ${state.joinDrawerOpen ? "open" : ""}" id="joinDrawer">
-            <input class="code-input" id="inviteInput" placeholder="HGV1- 초대 코드 붙여넣기 (최초 1회만)" />
+          <div class="join-drawer" id="joinDrawer" inert>
+            <input class="code-input" id="ticketInput" placeholder="HGV1- 초대 코드 붙여넣기 (최초 1회만)" />
             <button class="btn-primary" id="btnJoinSubmit" style="height:42px;padding:0 18px;">입장</button>
           </div>
         </section>
       </div>
-    `;
-    document.getElementById("nickInput").oninput = e => {
+    `));
+    byId("nickInput").oninput = e => {
       state.nickname = e.target.value;
+      setText(root.querySelector(".nick-avatar"), initial(state.nickname));
       postAction("updateNickname", { nickname: state.nickname });
     };
-    document.querySelectorAll(".squad-row").forEach(btn => {
-      btn.onclick = () => {
-        const sq = state.savedSquads.find(x => x.id === btn.dataset.squad);
-        state.squadName = sq ? sq.name : "스쿼드";
-        state.mode = "room";
-        state.peers.forEach(p => { p.videoLive = true; });
-        render();
-        postAction("rejoinSquad", { id: btn.dataset.squad });
-      };
-    });
-    document.getElementById("btnHostNew").onclick = () => {
-      if (isNative) { postAction("hostNew", { squadName: "" }); return; }
-      state.squadName = "새 스쿼드";
+    byId("btnHostNew").onclick = () => {
+      const squadName = byId("squadNameInput").value.trim();
+      if (isNative) return postAction("hostNew", { squadName });
+      state.squadName = squadName || "새 스쿼드";
       state.mode = "room";
       state.peers.forEach(p => { p.videoLive = false; });
       state.live = false;
       render();
     };
-    document.getElementById("btnToggleJoin").onclick = () => {
-      state.joinDrawerOpen = !state.joinDrawerOpen;
-      const drawer = document.getElementById("joinDrawer");
-      drawer.classList.toggle("open", state.joinDrawerOpen);
-      if (state.joinDrawerOpen) setTimeout(() => document.getElementById("inviteInput")?.focus(), 80);
+    const ticketInput = byId("ticketInput");
+    byId("btnToggleJoin").onclick = () => {
+      const drawer = byId("joinDrawer");
+      drawer.inert = !drawer.classList.toggle("open");
+      if (!drawer.inert) ticketInput.focus();
     };
     const submitJoin = () => {
-      const ticket = document.getElementById("inviteInput").value.trim();
+      const ticket = ticketInput.value.trim();
       if (!ticket) return;
-      state.joinDrawerOpen = false;
-      if (isNative) { postAction("join", { ticket }); return; }
-      state.mode = "room"; render();
+      if (isNative) return postAction("join", { ticket });
+      state.mode = "room";
+      render();
     };
-    document.getElementById("btnJoinSubmit").onclick = submitJoin;
-    document.getElementById("inviteInput").onkeydown = e => { if (e.key === "Enter") submitJoin(); };
+    byId("btnJoinSubmit").onclick = submitJoin;
+    ticketInput.onkeydown = e => { if (e.key === "Enter" && !e.isComposing) submitJoin(); };
   }
 
-  function renderStage() {
-    const root = document.getElementById("stageRoot");
-    const visiblePeers = state.peers.filter(p => p.videoLive && !p.paused);
-    const showPeers = state.focusedPeerId
-      ? visiblePeers.filter(p => p.id === state.focusedPeerId)
-      : visiblePeers;
+  function initial(name) {
+    return (Array.from(name.trim())[0] || "?").toUpperCase();
+  }
 
-    if (showPeers.length === 0) {
-      const seats = [
-        { self: true, name: `${state.nickname} · 나`, status: state.live ? "공유 중" : "대기 중", dot: state.live ? "coral pulse" : "mint" },
-        ...state.peers.slice(0, 3).map(p => ({ name: p.name, status: `${p.rtt}ms`, dot: "mint" })),
-      ];
-      while (seats.length < 4) seats.push({ empty: true });
-      root.innerHTML = `
+  function renderLobby() {
+    if (state.mode === "connecting") {
+      if (byId("btnCancelConn")) return;
+      root.replaceChildren(element(`
+        <div class="lobby-wrap">
+          <section class="lobby-card glass" style="align-items:center;text-align:center;gap:20px;max-width:360px;">
+            <div style="display:flex;align-items:center;gap:10px;font-size:15px;font-weight:600;">
+              <span class="dot mint pulse"></span><span>스쿼드 연결 중…</span>
+            </div>
+            <button class="btn-tonal" id="btnCancelConn" style="width:100%;">취소</button>
+          </section>
+        </div>
+      `));
+      byId("btnCancelConn").onclick = leave;
+      return;
+    }
+    if (!byId("nickInput")) mountLobby();
+    const nick = byId("nickInput");
+    if (nick !== document.activeElement && nick.value !== state.nickname) nick.value = state.nickname;
+    setText(root.querySelector(".nick-avatar"), initial(nick.value));
+    syncRows(root.querySelector(".squad-list"), state.savedSquads, createSquadRow, (row, s) => {
+      row.classList.toggle("live", Boolean(s.live));
+      row.querySelector(".dot").classList.toggle("mint", Boolean(s.live));
+      setText(row.querySelector(".squad-badge"), initial(s.name));
+      setText(row.querySelector(".squad-name"), s.name);
+      setText(row.querySelector(".squad-status"), s.live ? `${s.membersOnline}명 접속 중` : s.lastUsed);
+      setText(row.querySelector(".squad-role"), s.role);
+    });
+  }
+
+  const waitingSlots = new Map();
+  let seatKey = null;
+
+  function renderWaiting() {
+    if (!root.querySelector(".waiting-wrap")) {
+      tiles.clear();
+      seatKey = null;
+      root.replaceChildren(element(`
         <div class="stage">
           <div class="waiting-wrap">
-            <div class="seat-grid">
-              ${seats.map((s, idx) => s.empty ? `
-                <button class="seat-card empty" data-copy-seat="${idx}">
-                  ${ICONS.plus}
-                  <span style="font-size:12px;font-weight:500;">초대</span>
-                </button>
-              ` : `
-                <div class="seat-card occupied">
-                  <div class="seat-avatar">${s.name[0]}</div>
-                  <div class="seat-name">${s.name}</div>
-                  <div class="seat-state"><span class="dot ${s.dot}"></span>${s.status}</div>
-                </div>
-              `).join("")}
-            </div>
+            <div class="seat-grid"></div>
             <div class="waiting-copy">
               <div class="waiting-title">공유 중인 화면이 없습니다</div>
               <div class="waiting-sub">창을 고르거나 <span class="kbd">F9</span> 키로 바로 공유를 시작하세요</div>
             </div>
           </div>
         </div>
-      `;
-      root.querySelectorAll("[data-copy-seat]").forEach(btn => {
-        btn.onclick = () => {
-          state.copied = true; renderTitlebar(); postAction("copyInvite");
-          btn.innerHTML = `<span style="color:var(--mint)">${ICONS.check}</span><span style="font-size:12px;color:var(--mint)">복사됨</span>`;
-          setTimeout(() => { state.copied = false; render(); }, 1800);
-        };
-      });
-      return;
+      `));
     }
+    const key = JSON.stringify([state.nickname, state.peers.map(p => [p.id, p.name])]);
+    const grid = root.querySelector(".seat-grid");
+    if (key !== seatKey) {
+      seatKey = key;
+      waitingSlots.clear();
+      const seats = [{ name: `${state.nickname} · 나` }, ...state.peers.slice(0, 3)];
+      const cards = seats.map((seat, index) => {
+        const card = element(`
+          <div class="seat-card occupied">
+            <div class="seat-avatar"></div><div class="seat-name"></div>
+            <div class="seat-state"><span class="dot mint"></span><span class="${index ? "wait-slot-rtt" : "self-state"}"></span></div>
+          </div>
+        `);
+        setText(card.querySelector(".seat-avatar"), initial(seat.name));
+        setText(card.querySelector(".seat-name"), seat.name);
+        if (index) waitingSlots.set(seat.id, card.querySelector(".wait-slot-rtt"));
+        return card;
+      });
+      while (cards.length < 4) {
+        const button = element(`
+          <button class="seat-card empty" data-copy-seat="${cards.length}">
+            ${ICONS.plus}${ICONS.check}<span style="font-size:12px;font-weight:500;"></span>
+          </button>
+        `);
+        button.onclick = copyInvite;
+        cards.push(button);
+      }
+      grid.replaceChildren(...cards);
+    }
+    const status = grid.querySelector(".self-state");
+    const dot = status.previousElementSibling;
+    dot.classList.toggle("mint", !state.live);
+    dot.classList.toggle("coral", state.live);
+    dot.classList.toggle("pulse", state.live);
+    setText(status, state.live ? "공유 중" : "대기 중");
+    grid.querySelectorAll("[data-copy-seat]").forEach(button => {
+      button.classList.toggle("copied", state.copied);
+      setText(button.querySelector("span"), state.copied ? "복사됨" : "초대");
+    });
+    state.peers.forEach(renderPeerStats);
+  }
 
-    const focused = Boolean(state.focusedPeerId);
-    root.innerHTML = `
-      <div class="stage">
-        <div class="tile-grid count-${showPeers.length}">
-          ${showPeers.map(peer => `
-            <div class="tile ${peer.id === state.pipPeerId ? "pip-active" : ""}" data-peer-id="${peer.id}">
-              ${!isNative ? `<canvas class="demo-feed" width="640" height="360" data-theme="${peer.theme || "customs"}"></canvas>` : (peer.ready === false ? `<div class="tile-waiting"><span class="dot"></span><span>연결 중</span></div>` : "")}
-              <div class="peer-pill">
-                <span class="dot mint"></span>
-                <span class="peer-name">${peer.name}</span>
-                <span class="peer-res">${peer.res}</span>
-                <button class="mini-icon-btn ${peer.muted ? "muted" : ""}" data-mute="${peer.id}" title="음소거">
-                  ${peer.muted ? ICONS.speakerOff : ICONS.speakerOn}
-                </button>
-              </div>
-              <div class="tile-hud">
-                <span class="hud-stats">${peer.fps}fps · ${peer.rtt}ms</span>
-                <span class="hud-div"></span>
-                <button class="mini-icon-btn ${peer.muted ? "muted" : ""}" data-mute="${peer.id}">
-                  ${peer.muted ? ICONS.speakerOff : ICONS.speakerOn}
-                </button>
-                <input class="vol-range" type="range" min="0" max="150" value="${peer.volume}" data-vol="${peer.id}" />
-                <button class="mini-icon-btn" data-pause="${peer.id}" title="일시정지">${ICONS.pause}</button>
-                <button class="mini-icon-btn" data-focus="${peer.id}" title="${focused ? "분할 보기" : "단독 확대"}">
-                  ${focused ? ICONS.grid : ICONS.expand}
-                </button>
-              </div>
-              <div class="ping-hint">우클릭으로 전술 핑</div>
-            </div>
-          `).join("")}
-        </div>
-      </div>
-    `;
+  function togglePeerMute(peerId) {
+    if (isNative) return postAction("mute", { peerId });
+    const peer = state.peers.find(p => p.id === peerId);
+    peer.muted = !peer.muted;
+    render();
+  }
 
-    // Paint demo canvases & bind interactions
-    root.querySelectorAll("canvas.demo-feed").forEach(c => paintScene(c, c.dataset.theme));
-    root.querySelectorAll(".tile").forEach(tile => {
-      const peerId = tile.dataset.peerId;
-      tile.oncontextmenu = e => {
-        e.preventDefault();
-        const r = tile.getBoundingClientRect();
-        firePing(peerId, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
-      };
-      tile.onclick = e => {
-        if (e.target.closest(".tile-hud, .peer-pill")) return;
-        if (e.altKey) {
-          const r = tile.getBoundingClientRect();
-          firePing(peerId, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
-          return;
-        }
-        if (!state.pipMode) {
-          state.focusedPeerId = state.focusedPeerId === peerId ? null : peerId;
-          render();
-          postAction("toggleFocus", { peerId });
-        }
-      };
-    });
-    root.querySelectorAll("[data-mute]").forEach(btn => {
-      btn.onclick = e => {
-        e.stopPropagation();
-        const p = state.peers.find(x => x.id === btn.dataset.mute);
-        if (p) { p.muted = !p.muted; render(); postAction("mute", { peerId: p.id }); }
-      };
-    });
-    root.querySelectorAll("[data-vol]").forEach(inp => {
-      inp.oninput = e => {
-        e.stopPropagation();
-        const p = state.peers.find(x => x.id === inp.dataset.vol);
-        if (p) { p.volume = Number(e.target.value); styleRange(inp, p.muted); postAction("gain", { peerId: p.id, gain: p.volume / 100 }); }
-      };
-      const p = state.peers.find(x => x.id === inp.dataset.vol);
-      styleRange(inp, p?.muted);
-    });
-    root.querySelectorAll("[data-pause]").forEach(btn => {
-      btn.onclick = e => {
-        e.stopPropagation();
-        const p = state.peers.find(x => x.id === btn.dataset.pause);
-        if (p) { p.paused = !p.paused; render(); postAction("pause", { peerId: p.id }); }
-      };
-    });
-    root.querySelectorAll("[data-focus]").forEach(btn => {
-      btn.onclick = e => {
-        e.stopPropagation();
-        const id = btn.dataset.focus;
-        state.focusedPeerId = state.focusedPeerId === id ? null : id;
-        render(); postAction("toggleFocus", { peerId: id });
-      };
-    });
+  function togglePeerPause(peerId) {
+    if (isNative) return postAction("pause", { peerId });
+    const peer = state.peers.find(p => p.id === peerId);
+    peer.paused = !peer.paused;
+    if (state.focusedPeerId === peerId) state.focusedPeerId = null;
+    render();
+  }
+
+  function toggleFocus(peerId) {
+    if (isNative) return postAction("toggleFocus", { peerId });
+    state.focusedPeerId = state.focusedPeerId === peerId ? null : peerId;
+    render();
   }
 
   function styleRange(inp, muted) {
@@ -1281,263 +1440,515 @@
     inp.style.background = `linear-gradient(90deg, ${fill} 0%, ${fill} ${pct}%, rgba(245,247,250,0.14) ${pct}%)`;
   }
 
-  function renderDock() {
-    const anchor = document.getElementById("dockAnchor");
-    const dock = document.getElementById("dockBar");
-    const pop = document.getElementById("popoverSlot");
-    if (state.mode === "lobby") {
-      anchor.style.display = "none";
-      return;
+  function syncVolume(row, peer) {
+    if (!row) return;
+    const slider = row.querySelector(".vol-range");
+    if (slider !== document.activeElement && activeSliderPeerId !== peer.id && Number(slider.value) !== peer.volume) {
+      slider.value = peer.volume;
     }
-    anchor.style.display = "flex";
-    const selWin = state.windows.find(w => w.id === state.selectedWindowId) || state.windows[0];
-    const preset = currentPreset();
+    styleRange(slider, peer.muted);
+    const pct = row.querySelector(".pct");
+    if (pct) setText(pct, `${peer.volume}%`);
+  }
 
-    if (state.dockMode === "mixer") {
-      pop.innerHTML = "";
-      dock.className = "dock glass mixer-open";
-      dock.innerHTML = `
-        <button class="share-cta ${state.live ? "live" : ""}" id="dockShare">
-          ${state.live ? `<span class="dot coral pulse"></span><span>중지</span>` : `<span>공유</span>`}
-          <span class="keycap">F9</span>
-        </button>
-        <div class="mixer-tracks">
-          ${state.peers.map(p => `
-            <div class="mixer-slot">
-              <div class="mixer-top">
-                <span style="font-weight:500;">${p.name}</span>
-                <span class="pct">${p.volume}%</span>
-              </div>
-              <div class="mixer-bot">
-                <button class="mini-icon-btn ${p.muted ? "muted" : ""}" data-mx-mute="${p.id}">
-                  ${p.muted ? ICONS.speakerOff : ICONS.speakerOn}
-                </button>
-                <input class="vol-range" type="range" min="0" max="150" value="${p.volume}" data-mx-vol="${p.id}" />
-                <button class="mini-icon-btn" data-mx-pause="${p.id}">
-                  ${p.paused ? ICONS.play : ICONS.pause}
-                </button>
-              </div>
-            </div>
-          `).join("")}
+  function setPeerGain(peerId, pct) {
+    const peer = state.peers.find(p => p.id === peerId);
+    pct = Math.max(0, Math.min(150, Math.round(pct)));
+    if (!peer || !Number.isFinite(pct) || peer.volume === pct) return;
+    peer.volume = pct;
+    syncVolume(tiles.get(peerId), peer);
+    syncVolume(tracks.get(peerId), peer);
+    postAction("gain", { peerId, gain: pct / 100 });
+  }
+
+  function endSliderDrag() {
+    if (activeSliderPeerId === null) return;
+    const peer = state.peers.find(p => p.id === activeSliderPeerId);
+    activeSliderPeerId = null;
+    if (!peer) return;
+    syncVolume(tiles.get(peer.id), peer);
+    syncVolume(tracks.get(peer.id), peer);
+  }
+  window.addEventListener("pointerup", endSliderDrag, true);
+  window.addEventListener("pointercancel", endSliderDrag, true);
+  window.addEventListener("blur", endSliderDrag);
+
+  // Both surfaces share their controls and look up the latest peer by ID after a Rust patch.
+  function bindPeerControls(row, peerId) {
+    row.querySelectorAll("[data-mute], [data-mx-mute]").forEach(button => {
+      button.onclick = () => togglePeerMute(peerId);
+    });
+    row.querySelector("[data-pause], [data-mx-pause]").onclick = () => togglePeerPause(peerId);
+    const slider = row.querySelector(".vol-range");
+    slider.onpointerdown = () => { activeSliderPeerId = peerId; };
+    slider.oninput = () => setPeerGain(peerId, Number(slider.value));
+  }
+
+  function syncPeerControls(row, peer) {
+    const muted = Boolean(peer.muted);
+    const paused = Boolean(peer.paused);
+    row.classList.toggle("muted", muted);
+    row.classList.toggle("paused", paused);
+    row.querySelectorAll("[data-mute], [data-mx-mute]").forEach(button => {
+      button.classList.toggle("muted", muted);
+      button.title = muted ? "음소거 해제" : "음소거";
+    });
+    const pause = row.querySelector("[data-pause], [data-mx-pause]");
+    pause.classList.toggle("paused", paused);
+    pause.title = paused ? "재생" : "일시정지";
+    syncVolume(row, peer);
+  }
+
+  function createTile(peer) {
+    const peerId = peer.id;
+    const tile = element(`
+      <div class="tile">
+        ${isNative ? "" : `<canvas class="demo-feed" width="640" height="360"></canvas>`}
+        <div class="tile-waiting"><span class="dot"></span><span>연결 중</span></div>
+        <div class="peer-pill">
+          <span class="dot mint"></span>
+          <span class="peer-name"></span>
+          <span class="peer-res"></span>
+          <button class="mini-icon-btn" data-mute>${ICONS.speakerOn}${ICONS.speakerOff}</button>
         </div>
-        <button class="dock-btn" id="dockCloseMixer">닫기</button>
-      `;
-      document.getElementById("dockShare").onclick = toggleShare;
-      document.getElementById("dockCloseMixer").onclick = () => { state.dockMode = "share"; renderDock(); };
-      dock.querySelectorAll("[data-mx-mute]").forEach(b => b.onclick = () => {
-        const p = state.peers.find(x => x.id === b.dataset.mxMute);
-        if (p) { p.muted = !p.muted; render(); }
-      });
-      dock.querySelectorAll("[data-mx-pause]").forEach(b => b.onclick = () => {
-        const p = state.peers.find(x => x.id === b.dataset.mxPause);
-        if (p) { p.paused = !p.paused; render(); }
-      });
-      dock.querySelectorAll("[data-mx-vol]").forEach(inp => {
-        const p = state.peers.find(x => x.id === inp.dataset.mxVol);
-        styleRange(inp, p?.muted);
-        inp.oninput = () => {
-          if (p) {
-            p.volume = Number(inp.value);
-            styleRange(inp, p.muted);
-            inp.closest(".mixer-slot").querySelector(".pct").textContent = `${p.volume}%`;
-          }
-        };
-      });
-      return;
+        <div class="tile-hud">
+          <span class="hud-stats tile-stats"></span>
+          <span class="hud-div"></span>
+          <button class="mini-icon-btn" data-mute>${ICONS.speakerOn}${ICONS.speakerOff}</button>
+          <input class="vol-range" type="range" min="0" max="150" data-vol aria-label="볼륨" />
+          <button class="mini-icon-btn" data-pause>${ICONS.pause}${ICONS.play}</button>
+          <button class="mini-icon-btn" data-focus>${ICONS.expand}${ICONS.grid}</button>
+        </div>
+        <div class="ping-hint">우클릭으로 전술 핑</div>
+        <div class="ping-layer"></div>
+      </div>
+    `);
+    tile.dataset.peerId = peerId;
+    if (!isNative) paintScene(tile.querySelector("canvas"), peer.theme || "customs");
+    tile.querySelectorAll("[data-mute]").forEach(btn => { btn.dataset.mute = peerId; });
+    tile.querySelector("[data-vol]").dataset.vol = peerId;
+    tile.querySelector("[data-pause]").dataset.pause = peerId;
+    const focus = tile.querySelector("[data-focus]");
+    focus.dataset.focus = peerId;
+    focus.onclick = () => toggleFocus(peerId);
+    bindPeerControls(tile, peerId);
+    const pingAt = e => {
+      const r = tile.getBoundingClientRect();
+      if (r.width && r.height) sendPing(peerId, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+    };
+    tile.oncontextmenu = e => {
+      e.preventDefault();
+      if (!e.target.closest(".tile-hud, .peer-pill")) pingAt(e);
+    };
+    tile.onclick = e => {
+      if (e.target.closest(".tile-hud, .peer-pill")) return;
+      if (e.altKey) pingAt(e);
+      else if (!state.pipMode) toggleFocus(peerId);
+    };
+    return tile;
+  }
+
+  function eligiblePeers() {
+    return state.peers.filter(p => p.videoLive && !p.paused);
+  }
+
+  function effectivePipPeerId() {
+    const eligible = eligiblePeers();
+    if (eligible.some(p => p.id === state.pipPeerId)) return state.pipPeerId;
+    if (eligible.some(p => p.id === state.focusedPeerId)) return state.focusedPeerId;
+    return eligible[0]?.id ?? null;
+  }
+
+  function renderStage() {
+    const eligible = eligiblePeers();
+    const target = state.pipMode ? effectivePipPeerId() : state.focusedPeerId;
+    const focused = eligible.find(p => p.id === target);
+    const visible = focused ? [focused] : eligible;
+    byId("ambientGlow").hidden = visible.length > 0;
+    if (!visible.length) return renderWaiting();
+
+    let grid = root.querySelector(".tile-grid");
+    if (!grid) {
+      waitingSlots.clear();
+      root.replaceChildren(element(`<div class="stage"><div class="tile-grid"></div></div>`));
+      grid = root.querySelector(".tile-grid");
     }
+    const gridClass = `tile-grid count-${visible.length}`;
+    if (grid.className !== gridClass) grid.className = gridClass;
+    tiles = syncRows(grid, visible, createTile, (tile, peer) => {
+      const isFocused = peer.id === state.focusedPeerId;
+      tile.classList.toggle("pip-active", state.pipMode && peer.id === target);
+      tile.classList.toggle("focused", isFocused);
+      tile.querySelector("[data-focus]").title = isFocused ? "분할 보기" : "단독 확대";
+      setText(tile.querySelector(".peer-name"), peer.name);
+      syncPeerControls(tile, peer);
+    });
+    visible.forEach(renderPeerStats);
+  }
 
-    dock.className = "dock glass";
-    dock.innerHTML = `
-      <button class="share-cta ${state.live ? "live" : ""}" id="dockShare">
-        ${state.live ? `<span class="dot coral pulse"></span><span>공유 중지</span>` : `<span>공유 시작</span>`}
-        <span class="keycap">F9</span>
-      </button>
-      <span class="dock-div"></span>
-      <button class="dock-btn ${state.dockMode === "source" ? "active" : ""}" id="dockSource">
-        ${ICONS.monitor}<span class="source-name">${selWin.title}</span>${ICONS.chevron}
-      </button>
-      <button class="dock-btn ${state.dockMode === "quality" ? "active" : ""}" id="dockQuality">
-        <span style="font-variant-numeric:tabular-nums;">${preset.label}</span>${ICONS.chevron}
-      </button>
-      <button class="dock-btn ${state.gameAudio ? "mint" : ""}" id="dockAudio">
-        ${state.gameAudio ? ICONS.speakerOn : ICONS.speakerOff}<span>게임음</span>
-      </button>
-      <button class="dock-btn ${state.selfPreview && state.live ? "active" : ""}" id="dockPreview" title="내 화면 프리뷰">
-        ${ICONS.eye}
-      </button>
-      <button class="dock-btn" id="dockMixer">${ICONS.mixer}<span>믹서</span></button>
-    `;
+  function createTrack({ id }) {
+    const row = element(`
+      <div class="mixer-slot">
+        <div class="mixer-top">
+          <span class="mixer-name" style="font-weight:500;"></span>
+          <span class="pct"></span>
+        </div>
+        <div class="mixer-bot">
+          <button class="mini-icon-btn" data-mx-mute>${ICONS.speakerOn}${ICONS.speakerOff}</button>
+          <input class="vol-range" type="range" min="0" max="150" data-mx-vol aria-label="볼륨" />
+          <button class="mini-icon-btn" data-mx-pause>${ICONS.pause}${ICONS.play}</button>
+        </div>
+      </div>
+    `);
+    row.querySelector("[data-mx-mute]").dataset.mxMute = id;
+    row.querySelector("[data-mx-vol]").dataset.mxVol = id;
+    row.querySelector("[data-mx-pause]").dataset.mxPause = id;
+    bindPeerControls(row, id);
+    return row;
+  }
 
-    document.getElementById("dockShare").onclick = toggleShare;
-    document.getElementById("dockSource").onclick = () => {
-      state.dockMode = state.dockMode === "source" ? "share" : "source";
+  function setDockMode(mode, { selected = false } = {}) {
+    if (state.pipMode || state.mode !== "room") mode = "share";
+    if (state.dockMode === "source" && mode !== "source" && !selected) {
+      postAction("cancelPendingShare");
+    }
+    state.dockMode = mode;
+    renderDock();
+    if (!isNative) syncDemoChips();
+  }
+
+  function mountDock(dock) {
+    dock.append(
+      element(`
+        <button class="share-cta" id="dockShare">
+          <span class="dot coral pulse"></span><span class="share-label"></span><span class="keycap">F9</span>
+        </button>
+      `),
+      element(`
+        <div id="dockControls" style="display:contents">
+          <span class="dock-div"></span>
+          <button class="dock-btn" id="dockSource">
+            ${ICONS.monitor}<span class="source-name"></span>${ICONS.chevron}
+          </button>
+          <button class="dock-btn" id="dockQuality">
+            <span style="font-variant-numeric:tabular-nums;"></span>${ICONS.chevron}
+          </button>
+          <button class="dock-btn" id="dockAudio">
+            ${ICONS.speakerOn}${ICONS.speakerOff}<span>게임음</span>
+          </button>
+          <button class="dock-btn" id="dockPreview" title="내 화면 프리뷰">${ICONS.eye}</button>
+          <button class="dock-btn" id="dockMixer">${ICONS.mixer}<span>믹서</span></button>
+        </div>
+      `),
+      element(`<div class="mixer-tracks"></div>`),
+      element(`<button class="dock-btn" id="dockCloseMixer">닫기</button>`)
+    );
+    byId("dockShare").onclick = toggleShare;
+    byId("dockSource").onclick = () => {
+      setDockMode(state.dockMode === "source" ? "share" : "source");
       if (state.dockMode === "source") postAction("refreshWindows");
+    };
+    byId("dockQuality").onclick = () => setDockMode(state.dockMode === "quality" ? "share" : "quality");
+    byId("dockAudio").onclick = () => {
+      if (isNative) return postAction("toggleAudio");
+      state.gameAudio = !state.gameAudio;
       renderDock();
     };
-    document.getElementById("dockQuality").onclick = () => { state.dockMode = state.dockMode === "quality" ? "share" : "quality"; renderDock(); };
-    document.getElementById("dockAudio").onclick = () => { state.gameAudio = !state.gameAudio; renderDock(); postAction("toggleAudio"); };
-    document.getElementById("dockPreview").onclick = () => {
+    byId("dockPreview").onclick = () => {
+      if (isNative) return postAction("toggleSelfPreview");
       state.selfPreview = !state.selfPreview;
-      postAction("toggleSelfPreview");
-      renderSelfPreview(); renderDock(); reportTileRects();
+      render();
     };
-    document.getElementById("dockMixer").onclick = () => { state.dockMode = "mixer"; renderDock(); };
+    byId("dockMixer").onclick = () => setDockMode("mixer");
+    byId("dockCloseMixer").onclick = () => setDockMode("share");
+  }
 
-    // Popovers
+  function syncThumb(card) {
+    const image = card.querySelector(".win-thumb");
+    const url = thumbCache[card.dataset.win];
+    if (!url) {
+      image.hidden = true;
+      image.removeAttribute("src");
+      return;
+    }
+    if (image.getAttribute("src") !== url) image.src = url;
+    image.hidden = false;
+  }
+
+  function updateThumbs(thumbMap) {
+    thumbCache = Object.create(null);
+    for (const [id, dataUrl] of Object.entries(thumbMap)) {
+      if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/png;base64,")) {
+        thumbCache[id] = dataUrl;
+      }
+    }
     if (state.dockMode === "source") {
-      pop.innerHTML = `
+      byId("popoverSlot").querySelectorAll("[data-win]").forEach(syncThumb);
+    }
+  }
+
+  function createSourceCard(win) {
+    const hwnd = win.id;
+    const card = element(`
+      <button class="source-card">
+        <div class="source-thumb">
+          <img class="win-thumb" alt="" hidden />
+          ${isNative ? `<span class="thumb-fallback">${ICONS.monitor}</span>` : `<canvas width="240" height="135"></canvas>`}
+          <span class="source-tag"><span class="dot mint" style="width:5px;height:5px;"></span>게임</span>
+        </div>
+        <div class="source-info">
+          <div style="min-width:0;">
+            <div class="source-title"></div>
+            <div class="source-exe"></div>
+          </div>
+          <span class="source-check" style="color:var(--mint);">${ICONS.check}</span>
+        </div>
+      </button>
+    `);
+    card.dataset.win = hwnd;
+    syncThumb(card);
+    if (!isNative) paintScene(card.querySelector("canvas"), win.theme || "customs");
+    card.onclick = () => {
+      if (!isNative) state.selectedWindowId = hwnd;
+      setDockMode("share", { selected: true });
+      if (isNative) postAction("selectWindow", { hwnd });
+      else renderSelfPreview();
+    };
+    return card;
+  }
+
+  function renderSourcePicker(pop) {
+    if (!pop.querySelector(".source-grid")) {
+      pop.replaceChildren(element(`
         <div class="popover glass">
           <div class="pop-head">
             <span class="pop-title">공유할 창 선택</span>
             <button class="ghost-btn" id="btnRefreshWin" style="height:24px;font-size:11.5px;">새로고침</button>
           </div>
-          <div class="source-grid">
-            ${state.windows.map(w => `
-              <button class="source-card ${w.id === state.selectedWindowId ? "selected" : ""}" data-win="${w.id}">
-                <div class="source-thumb">
-                  ${w.thumb ? `<img src="${w.thumb}" alt="" />` : (!isNative ? `<canvas width="240" height="135" data-thumb-theme="${w.theme || "customs"}"></canvas>` : "")}
-                  ${w.game ? `<span class="source-tag"><span class="dot mint" style="width:5px;height:5px;"></span>게임</span>` : ""}
-                </div>
-                <div class="source-info">
-                  <div style="min-width:0;">
-                    <div class="source-title">${w.title}</div>
-                    <div class="source-exe">${w.exe}</div>
-                  </div>
-                  ${w.id === state.selectedWindowId ? `<span style="color:var(--mint);">${ICONS.check}</span>` : ""}
-                </div>
-              </button>
-            `).join("")}
-          </div>
+          <div class="source-grid"></div>
+          <div class="source-empty">공유할 수 있는 창이 없습니다</div>
         </div>
-      `;
-      pop.querySelectorAll("[data-thumb-theme]").forEach(c => paintScene(c, c.dataset.thumbTheme));
-      const refBtn = document.getElementById("btnRefreshWin");
-      if (refBtn) refBtn.onclick = () => postAction("refreshWindows");
-      pop.querySelectorAll("[data-win]").forEach(card => {
-        card.onclick = () => {
-          state.selectedWindowId = Number(card.dataset.win);
-          state.dockMode = "share";
-          render();
-          postAction("selectWindow", { hwnd: state.selectedWindowId });
-        };
-      });
-    } else if (state.dockMode === "quality") {
-      pop.innerHTML = `
+      `));
+      byId("btnRefreshWin").onclick = () => postAction("refreshWindows");
+    }
+    pop.querySelector(".source-empty").hidden = state.windows.length !== 0;
+    syncRows(pop.querySelector(".source-grid"), state.windows, createSourceCard, (card, win) => {
+      const selected = win.id === state.selectedWindowId;
+      card.classList.toggle("selected", selected);
+      card.querySelector(".source-check").hidden = !selected;
+      card.querySelector(".source-tag").hidden = !win.game;
+      setText(card.querySelector(".source-title"), win.title);
+      setText(card.querySelector(".source-exe"), win.exe);
+    });
+  }
+
+  function renderQualityPicker(pop) {
+    if (!pop.querySelector(".quality-list")) {
+      pop.replaceChildren(element(`
         <div class="popover glass">
           <div class="pop-head"><span class="pop-title">화질 프리셋</span></div>
           <div class="quality-list">
             ${PRESETS.map(pr => `
-              <button class="quality-row ${pr.id === state.preset ? "selected" : ""}" data-preset="${pr.id}">
+              <button class="quality-row" data-preset="${pr.id}">
                 <span class="q-main">${pr.label}${pr.tag ? `<span class="q-badge">${pr.tag}</span>` : ""}</span>
                 <span class="q-rate">${pr.rate}</span>
               </button>
             `).join("")}
           </div>
         </div>
-      `;
+      `));
       pop.querySelectorAll("[data-preset]").forEach(row => {
         row.onclick = () => {
-          state.preset = row.dataset.preset;
-          state.bitrateMbps = state.preset === "P1440Fps60" ? "13.8" : state.preset === "P1080Fps60" ? "8.4" : "4.8";
-          state.dockMode = "share";
+          const preset = row.dataset.preset;
+          setDockMode("share");
+          if (isNative) return postAction("setQuality", { preset });
+          state.preset = preset;
+          state.bitrateMbps = (parseFloat(currentPreset().rate) - (preset === "P1440Fps60" ? 0.2 : 0.1)).toFixed(1);
           render();
-          postAction("setQuality", { preset: state.preset });
         };
       });
-    } else {
-      pop.innerHTML = "";
     }
+    pop.querySelectorAll("[data-preset]").forEach(row => {
+      row.classList.toggle("selected", row.dataset.preset === state.preset);
+    });
+  }
+
+  function renderDock() {
+    const room = state.mode === "room";
+    const dock = byId("dockBar");
+    const pop = byId("popoverSlot");
+    byId("dockAnchor").classList.toggle("dock-hidden", !room);
+    if (!room) {
+      if (pop.firstChild) pop.replaceChildren();
+      if (tracks.size) {
+        dock.querySelector(".mixer-tracks").replaceChildren();
+        tracks.clear();
+      }
+      return;
+    }
+    if (!byId("dockShare")) mountDock(dock);
+    const mixer = state.dockMode === "mixer";
+    const share = byId("dockShare");
+    share.classList.toggle("live", state.live);
+    share.querySelector(".dot").hidden = !state.live;
+    setText(share.querySelector(".share-label"), mixer
+      ? (state.live ? "중지" : "공유")
+      : (state.live ? "공유 중지" : "공유 시작"));
+    dock.classList.toggle("mixer-open", mixer);
+    byId("dockControls").hidden = mixer;
+    byId("dockCloseMixer").hidden = !mixer;
+    const trackList = dock.querySelector(".mixer-tracks");
+    trackList.hidden = !mixer;
+    if (mixer) {
+      tracks = syncRows(trackList, state.peers, createTrack, (row, peer) => {
+        setText(row.querySelector(".mixer-name"), peer.name);
+        syncPeerControls(row, peer);
+      });
+    } else {
+      const selWin = state.windows.find(w => w.id === state.selectedWindowId) || null;
+      const sourceLabel = selWin ? selWin.title : "창 선택";
+      setText(dock.querySelector(".source-name"), sourceLabel);
+      setText(byId("dockQuality").querySelector("span"), currentPreset().label);
+      byId("dockSource").classList.toggle("active", state.dockMode === "source");
+      byId("dockQuality").classList.toggle("active", state.dockMode === "quality");
+      byId("dockAudio").classList.toggle("mint", state.gameAudio);
+      byId("dockPreview").classList.toggle("active", state.selfPreview && state.live);
+    }
+    if (state.dockMode === "source") renderSourcePicker(pop);
+    else if (state.dockMode === "quality") renderQualityPicker(pop);
+    else if (pop.firstChild) pop.replaceChildren();
   }
 
   function renderSelfPreview() {
-    const el = document.getElementById("selfPreview");
     const show = state.mode === "room" && state.live && state.selfPreview && !state.pipMode;
-    el.style.display = show ? "block" : "none";
-    if (show) {
-      const selfCanvas = document.getElementById("selfCanvas");
-      if (isNative) {
-        selfCanvas.style.display = "none";
-      } else {
-        selfCanvas.style.display = "block";
-        const selWin = state.windows.find(w => w.id === state.selectedWindowId) || state.windows[0];
-        if (selWin) paintScene(selfCanvas, selWin.theme || "customs");
-      }
-      document.getElementById("selfStats").textContent = `${currentPreset().short} · ${state.bitrateMbps}M`;
+    preview.hidden = !show;
+    if (!show || isNative) return;
+    const win = state.windows.find(w => w.id === state.selectedWindowId);
+    const canvas = byId("selfCanvas");
+    if (win && canvas.dataset.theme !== win.theme) {
+      canvas.dataset.theme = win.theme;
+      paintScene(canvas, win.theme);
     }
+  }
+
+  function renderOpacity() {
+    const range = byId("pipOpRange");
+    if (Number(range.value) !== state.pipOpacity) range.value = state.pipOpacity;
+    byId("appShell").style.opacity = state.pipMode ? (state.pipOpacity / 100).toFixed(2) : "1";
+    styleRange(range, false);
+    setText(byId("pipOpLabel"), `${state.pipOpacity}%`);
   }
 
   function renderPip() {
-    const shell = document.getElementById("appShell");
-    shell.classList.toggle("pip-mode", state.pipMode);
-    shell.style.opacity = state.pipMode ? (state.pipOpacity / 100).toFixed(2) : "1";
-    const pipPeers = document.getElementById("pipPeers");
-    pipPeers.innerHTML = state.peers.map(p => `
-      <button class="pip-peer-btn ${p.id === state.pipPeerId ? "active" : ""}" data-pip-peer="${p.id}">${p.name}</button>
-    `).join("");
-    pipPeers.querySelectorAll("[data-pip-peer]").forEach(b => {
-      b.onclick = () => { state.pipPeerId = b.dataset.pipPeer; render(); };
+    byId("appShell").classList.toggle("pip-mode", state.pipMode);
+    renderOpacity();
+    const activeId = effectivePipPeerId();
+    syncRows(byId("pipPeers"), eligiblePeers(), ({ id }) => {
+      const button = element(`<button class="pip-peer-btn"></button>`);
+      button.dataset.pipPeer = id;
+      button.onclick = () => { state.pipPeerId = id; render(); };
+      return button;
+    }, (button, peer) => {
+      button.classList.toggle("active", peer.id === activeId);
+      button.title = peer.name;
+      setText(button, peer.name);
     });
-    const opRange = document.getElementById("pipOpRange");
-    opRange.value = state.pipOpacity;
-    styleRange(opRange, false);
-    document.getElementById("pipOpLabel").textContent = `${state.pipOpacity}%`;
   }
 
   function toggleShare() {
+    if (isNative) return postAction(state.live ? "stopShare" : "startShare");
     state.live = !state.live;
     render();
-    postAction(state.live ? "startShare" : "stopShare");
   }
 
   let lastRectsJson = "";
+  let reportPending = false;
+
+  function scheduleReportTileRects() {
+    if (!isNative || reportPending) return;
+    reportPending = true;
+    requestAnimationFrame(() => {
+      reportPending = false;
+      reportTileRects();
+    });
+  }
+
   function reportTileRects() {
-    if (!isNative) return;
     const dpr = window.devicePixelRatio || 1;
     const rects = [];
-    if (state.mode === "room") {
-      document.querySelectorAll(".tile[data-peer-id]").forEach(el => {
-        const r = el.getBoundingClientRect();
-        if (r.width > 4 && r.height > 4) {
-          rects.push({ peerId: el.dataset.peerId, x: r.left * dpr, y: r.top * dpr, width: r.width * dpr, height: r.height * dpr });
-        }
-      });
-      const selfEl = document.getElementById("selfPreview");
-      if (selfEl && selfEl.style.display !== "none") {
-        const r = selfEl.getBoundingClientRect();
-        if (r.width > 4 && r.height > 4) {
-          rects.push({ peerId: "__self__", x: r.left * dpr, y: r.top * dpr, width: r.width * dpr, height: r.height * dpr });
-        }
+    function measure(el, peerId) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 4 && r.height > 4) {
+        rects.push({ peerId, x: r.left * dpr, y: r.top * dpr, width: r.width * dpr, height: r.height * dpr });
       }
     }
-    const json = JSON.stringify(rects);
+    if (state.mode === "room") {
+      root.querySelectorAll(".tile").forEach(tile => measure(tile, tile.dataset.peerId));
+      if (!preview.hidden) measure(preview, "__self__");
+    }
+    const layout = {
+      viewportWidth: Math.round(window.innerWidth * dpr),
+      viewportHeight: Math.round(window.innerHeight * dpr),
+      rects,
+    };
+    const json = JSON.stringify(layout);
     if (json !== lastRectsJson) {
       lastRectsJson = json;
-      postAction("tileRects", { rects });
+      postAction("tileRects", layout);
     }
   }
 
   function renderError() {
-    const el = document.getElementById("errorBanner");
-    if (state.error) {
-      el.textContent = state.error;
-      el.classList.add("show");
-    } else {
-      el.classList.remove("show");
-    }
+    const banner = byId("errorBanner");
+    setText(banner, state.error);
+    banner.classList.toggle("show", Boolean(state.error));
   }
 
   function render() {
-    document.getElementById("ambientGlow").style.display =
-      (state.mode !== "room" || !state.peers.some(p => p.videoLive && !p.paused)) ? "block" : "none";
+    if (state.mode === "room") {
+      renderStage();
+    } else {
+      state.pipPeerId = null;
+      activeSliderPeerId = null;
+      tiles.clear();
+      waitingSlots.clear();
+      byId("ambientGlow").hidden = false;
+      byId("pingToast").hidden = true;
+      markers.forEach((timer, marker) => removeMarker(marker));
+      renderLobby();
+    }
     renderTitlebar();
     renderError();
-    if (state.mode !== "room") renderLobby();
-    else renderStage();
-    renderDock();
+    setDockMode(state.dockMode);
     renderSelfPreview();
     renderPip();
-    syncDemoChips();
-    requestAnimationFrame(reportTileRects);
+    scheduleReportTileRects();
+  }
+
+  function update(patch) {
+    // Gain changes don't cause a Rust push. Keep the local value during an in-flight drag.
+    const dragging = activeSliderPeerId && state.peers.find(p => p.id === activeSliderPeerId);
+    Object.assign(state, patch);
+    if (dragging) {
+      const peer = state.peers.find(p => p.id === activeSliderPeerId);
+      if (peer) peer.volume = dragging.volume;
+      else activeSliderPeerId = null;
+    }
+    if (patch.windows) {
+      const ids = new Set(state.windows.map(w => String(w.id)));
+      for (const id of Object.keys(thumbCache)) {
+        if (!ids.has(id)) delete thumbCache[id];
+      }
+    }
+    if (state.selectSourceRequest > lastSelectSourceRequest) {
+      // Consume the request only after Rust restores the full window.
+      if (state.pipMode) togglePip(false);
+      else {
+        lastSelectSourceRequest = state.selectSourceRequest;
+        state.dockMode = "source";
+      }
+    }
+    render();
   }
 
   // Native window chrome controls, drag, resize & error dismiss
@@ -1562,28 +1973,39 @@
       if (e.button === 0) postAction("dragResize", { dir: el.dataset.resize });
     });
   });
-  window.addEventListener("resize", () => requestAnimationFrame(reportTileRects));
+  if (isNative) {
+    window.addEventListener("resize", scheduleReportTileRects);
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(scheduleReportTileRects);
+      observer.observe(root);
+      observer.observe(preview);
+    }
+  }
 
   // PIP controls
-  document.getElementById("pipOpRange").oninput = e => {
+  byId("pipOpRange").oninput = e => {
     state.pipOpacity = Number(e.target.value);
-    renderPip();
+    renderOpacity();
     postAction("setPipOpacity", { opacity: state.pipOpacity });
   };
-  document.getElementById("pipExitBtn").onclick = () => {
-    state.pipMode = false; render(); postAction("togglePip", { enabled: false });
-  };
+  byId("pipExitBtn").onclick = () => togglePip(false);
 
   // Global keyboard shortcuts
   window.addEventListener("keydown", e => {
     if (e.key === "Escape") {
-      if (state.dockMode !== "share") { state.dockMode = "share"; renderDock(); }
-      else if (state.pipMode) { state.pipMode = false; render(); }
-      else if (state.focusedPeerId) { state.focusedPeerId = null; render(); }
-    } else if (e.key === "F9" && state.mode === "room") {
-      e.preventDefault(); toggleShare();
-    } else if (e.key === "F10" && state.mode === "room") {
-      e.preventDefault(); state.pipMode = !state.pipMode; render();
+      if (e.repeat || e.isComposing) return;
+      if (state.pipMode) togglePip(false);
+      else if (state.dockMode !== "share") setDockMode("share");
+      else if (state.focusedPeerId) {
+        if (isNative) postAction("clearFocus");
+        else { state.focusedPeerId = null; render(); }
+      }
+    } else if ((e.key === "F9" || e.key === "F10") && state.mode === "room") {
+      e.preventDefault();
+      if (!isNative && !e.repeat) {
+        if (e.key === "F9") toggleShare();
+        else togglePip(!state.pipMode);
+      }
     }
   });
 
@@ -1602,7 +2024,20 @@
     });
   }
 
-  document.querySelectorAll(".demo-chip").forEach(chip => {
+  // Register every callback before the ready handshake. Native UI waits for hydration.
+  window.__hgv = {
+    update,
+    updateTelemetry,
+    updateThumbs,
+    receivePing(ping) { displayPing(ping.peerId, ping.nx, ping.ny, ping.author); },
+  };
+  if (isNative) {
+    postAction("ready");
+    return;
+  }
+
+  const chips = Array.from(document.querySelectorAll(".demo-chip"));
+  chips.forEach(chip => {
     chip.onclick = () => {
       const s = chip.dataset.scene;
       state.pipMode = false;
@@ -1620,27 +2055,18 @@
       }
       render();
       if (s === "live") {
-        setTimeout(() => firePing("minsu", 0.62, 0.44, "지훈"), 260);
+        setTimeout(() => displayPing("minsu", 0.62, 0.44, "지훈"), 260);
       }
     };
   });
 
-  // Expose Rust -> WebView2 IPC hook
-  window.__hgv = {
-    update(patch) { Object.assign(state, patch); render(); },
-    receivePing(ping) { firePing(ping.peerId, ping.nx, ping.ny, ping.author); },
-  };
-  if (isNative) { postAction("ready"); }
-
   // Optional ?scene=lobby|waiting|live|source|mixer|pip for direct preview
   const initScene = new URLSearchParams(location.search).get("scene");
-  if (initScene && !isNative) {
-    const chip = document.querySelector(`.demo-chip[data-scene="${initScene}"]`);
-    if (chip) chip.click();
-    else render();
-  } else {
+  const chip = chips.find(c => c.dataset.scene === initScene);
+  if (chip) chip.click();
+  else {
     render();
-    if (!isNative) setTimeout(() => firePing("minsu", 0.62, 0.44, "지훈"), 420);
+    setTimeout(() => displayPing("minsu", 0.62, 0.44, "지훈"), 420);
   }
 })();
 </script>

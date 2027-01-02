@@ -9,7 +9,7 @@ pub struct PeerId(pub String);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamPreset {
-    #[serde(alias = "P720Fps30")]
+    P720Fps30,
     P720Fps60,
     P1080Fps30,
     #[default]
@@ -18,7 +18,8 @@ pub enum StreamPreset {
 }
 
 impl StreamPreset {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
+        Self::P720Fps30,
         Self::P720Fps60,
         Self::P1080Fps30,
         Self::P1080Fps60,
@@ -27,7 +28,7 @@ impl StreamPreset {
 
     pub const fn width(self) -> u32 {
         match self {
-            Self::P720Fps60 => 1280,
+            Self::P720Fps30 | Self::P720Fps60 => 1280,
             Self::P1080Fps30 | Self::P1080Fps60 => 1920,
             Self::P1440Fps60 => 2560,
         }
@@ -35,7 +36,7 @@ impl StreamPreset {
 
     pub const fn height(self) -> u32 {
         match self {
-            Self::P720Fps60 => 720,
+            Self::P720Fps30 | Self::P720Fps60 => 720,
             Self::P1080Fps30 | Self::P1080Fps60 => 1080,
             Self::P1440Fps60 => 1440,
         }
@@ -43,13 +44,14 @@ impl StreamPreset {
 
     pub const fn fps(self) -> u32 {
         match self {
-            Self::P1080Fps30 => 30,
+            Self::P720Fps30 | Self::P1080Fps30 => 30,
             Self::P720Fps60 | Self::P1080Fps60 | Self::P1440Fps60 => 60,
         }
     }
 
     pub const fn bitrate_kbps(self) -> u32 {
         match self {
+            Self::P720Fps30 => 2500,
             Self::P720Fps60 => 4500,
             Self::P1080Fps30 => 5000,
             Self::P1080Fps60 => 8500,
@@ -59,6 +61,7 @@ impl StreamPreset {
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::P720Fps30 => "720p30",
             Self::P720Fps60 => "720p60",
             Self::P1080Fps30 => "1080p30",
             Self::P1080Fps60 => "1080p60",
@@ -295,6 +298,18 @@ pub fn compute_tile_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preset_720p30_round_trips_without_upgrading() {
+        let preset = StreamPreset::P720Fps30;
+        assert_eq!((preset.width(), preset.height()), (1280, 720));
+        assert_eq!((preset.fps(), preset.bitrate_kbps()), (30, 2500));
+        assert_eq!(preset.label(), "720p30");
+        assert_eq!(StreamPreset::ALL[0], preset);
+        let json = serde_json::to_string(&preset).unwrap();
+        assert_eq!(json, r#""P720Fps30""#);
+        assert_eq!(serde_json::from_str::<StreamPreset>(&json).unwrap(), preset);
+    }
 
     fn stage(width: f32, height: f32) -> TileRect {
         TileRect { x: 17.0, y: 23.0, width, height }

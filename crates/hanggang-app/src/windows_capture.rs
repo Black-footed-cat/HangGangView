@@ -17,11 +17,11 @@ use windows::{
             Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice},
             Gdi::{
                 CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-                GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-                DIB_RGB_COLORS,
+                GetDIBits, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
+                BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HBITMAP,
+                HDC, SRCCOPY,
             },
         },
-        Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS},
         System::{
             Threading::{
                 OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
@@ -132,76 +132,97 @@ pub fn valid_target(target: &CaptureTarget) -> bool {
     pid != 0 && pid == target.pid
 }
 
-/// Captures a compact 240x135 PNG data URL for the visual window picker.
+struct WindowDc(HWND, HDC);
+
+impl Drop for WindowDc {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseDC(self.0, self.1);
+        }
+    }
+}
+
+struct ThumbnailDc {
+    dc: HDC,
+    bitmap: HBITMAP,
+}
+
+impl Drop for ThumbnailDc {
+    fn drop(&mut self) {
+        unsafe {
+            // Also release a still-selected bitmap if restoring the old object failed.
+            let _ = DeleteDC(self.dc);
+            if !self.bitmap.is_invalid() {
+                let _ = DeleteObject(self.bitmap);
+            }
+        }
+    }
+}
+
+/// Scale in GDI so even an 8K window needs only a thumbnail-sized readback.
 pub fn capture_window_thumbnail(hwnd_raw: isize) -> Option<String> {
     const TW: usize = 240;
     const TH: usize = 135;
     let hwnd = HWND(hwnd_raw as _);
     let mut rect = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rect).ok()? };
-    let sw = (rect.right - rect.left).max(0) as usize;
-    let sh = (rect.bottom - rect.top).max(0) as usize;
-    if sw < 16 || sh < 16 || sw > 8192 || sh > 8192 {
+    let sw = rect.right.checked_sub(rect.left)?;
+    let sh = rect.bottom.checked_sub(rect.top)?;
+    if sw < 16 || sh < 16 {
         return None;
     }
-    let bgra = unsafe {
-        let screen_dc = GetDC(HWND::default());
-        if screen_dc.is_invalid() {
+    // 240 * 3 is DWORD-aligned. Read 24-bit top-down BGR and swap channels in place.
+    let mut rgb = vec![0u8; TW * TH * 3];
+    unsafe {
+        let src_dc = GetDC(hwnd);
+        if src_dc.is_invalid() {
             return None;
         }
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        let bmp = CreateCompatibleBitmap(screen_dc, sw as i32, sh as i32);
-        let old = SelectObject(mem_dc, bmp);
-        // PW_RENDERFULLCONTENT (2) captures D3D/DXGI/Chromium windows cleanly.
-        let ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
-        let mut pixels = vec![0u8; sw * sh * 4];
+        let _source = WindowDc(hwnd, src_dc);
+        let mem_dc = CreateCompatibleDC(src_dc);
+        if mem_dc.is_invalid() {
+            return None;
+        }
+        let bmp = CreateCompatibleBitmap(src_dc, TW as i32, TH as i32);
+        let _thumbnail = ThumbnailDc { dc: mem_dc, bitmap: bmp };
+        if bmp.is_invalid()
+            || SetStretchBltMode(mem_dc, HALFTONE) == 0
+            || !SetBrushOrgEx(mem_dc, 0, 0, None).as_bool()
+        {
+            return None;
+        }
+        let old_obj = SelectObject(mem_dc, bmp);
+        if old_obj.is_invalid() {
+            return None;
+        }
+        let copied = StretchBlt(
+            mem_dc, 0, 0, TW as i32, TH as i32, src_dc, 0, 0, sw, sh, SRCCOPY,
+        );
+        // GetDIBits requires an unselected bitmap, even when using the same DC.
+        if SelectObject(mem_dc, old_obj).is_invalid() || !copied.as_bool() {
+            return None;
+        }
         let mut info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: sw as i32,
-                biHeight: -(sh as i32),
+                biWidth: TW as i32,
+                biHeight: -(TH as i32),
                 biPlanes: 1,
-                biBitCount: 32,
+                biBitCount: 24,
                 biCompression: BI_RGB.0,
                 ..Default::default()
             },
             ..Default::default()
         };
-        let rows = if ok {
-            GetDIBits(
-                mem_dc,
-                bmp,
-                0,
-                sh as u32,
-                Some(pixels.as_mut_ptr().cast()),
-                &mut info,
-                DIB_RGB_COLORS,
-            )
-        } else {
-            0
-        };
-        SelectObject(mem_dc, old);
-        let _ = DeleteObject(bmp);
-        let _ = DeleteDC(mem_dc);
-        ReleaseDC(HWND::default(), screen_dc);
-        if rows == 0 {
+        let rows = GetDIBits(
+            mem_dc, bmp, 0, TH as u32, Some(rgb.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS,
+        );
+        if rows != TH as i32 {
             return None;
         }
-        pixels
-    };
-
-    // Fast nearest/box downsample to 240x135 RGB PNG
-    let mut rgb = vec![0u8; TW * TH * 3];
-    for y in 0..TH {
-        let sy = (y * sh / TH).min(sh - 1);
-        for x in 0..TW {
-            let sx = (x * sw / TW).min(sw - 1);
-            let src = (sy * sw + sx) * 4;
-            let dst = (y * TW + x) * 3;
-            rgb[dst] = bgra[src + 2];
-            rgb[dst + 1] = bgra[src + 1];
-            rgb[dst + 2] = bgra[src];
-        }
+    }
+    for pixel in rgb.as_chunks_mut::<3>().0 {
+        pixel.swap(0, 2);
     }
     let mut out = Vec::with_capacity(16 * 1024);
     let mut enc = png::Encoder::new(&mut out, TW as u32, TH as u32);
@@ -211,7 +232,10 @@ pub fn capture_window_thumbnail(hwnd_raw: isize) -> Option<String> {
     let mut writer = enc.write_header().ok()?;
     writer.write_image_data(&rgb).ok()?;
     writer.finish().ok()?;
-    Some(format!("data:image/png;base64,{}", STANDARD.encode(out)))
+    let mut url = String::with_capacity(22 + out.len().div_ceil(3) * 4);
+    url.push_str("data:image/png;base64,");
+    STANDARD.encode_string(out, &mut url);
+    Some(url)
 }
 
 pub struct CapturedFrame {

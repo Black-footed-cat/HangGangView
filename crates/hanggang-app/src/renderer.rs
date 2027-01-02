@@ -46,7 +46,7 @@ float4 tilePS(Vertex v): SV_Target {
     float radius = min(tileSizeRadius.z, min(size.x, size.y) * 0.5);
     float2 q = (abs(v.uv - 0.5) - 0.5) * size + radius;
     float d = length(max(q, 0)) + min(max(q.x, q.y), 0) - radius;
-    float3 bg = float3(8.0/255.0, 8.0/255.0, 10.0/255.0);
+    float3 bg = float3(7.0/255.0, 8.0/255.0, 10.0/255.0);
     return float4(lerp(bg, saturate(rgb), 1 - smoothstep(-0.5, 0.5, d)), 1);
 }
 Vertex guiVS(float2 xy: POSITION, float2 uv: TEXCOORD, float4 color: COLOR) {
@@ -290,7 +290,7 @@ impl Pipeline {
             ctx.OMSetRenderTargets(Some(std::slice::from_ref(&self.target)), None);
             ctx.ClearRenderTargetView(
                 self.target.as_ref().context("backbuffer")?,
-                &[8.0 / 255.0, 8.0 / 255.0, 10.0 / 255.0, 1.0],
+                &[7.0 / 255.0, 8.0 / 255.0, 10.0 / 255.0, 1.0],
             );
             ctx.OMSetBlendState(&self.blend, None, u32::MAX);
             ctx.RSSetState(&self.raster);
@@ -312,7 +312,7 @@ impl Pipeline {
                 let Ok(views) = planes else { continue };
                 let vp = tile_viewport(r);
                 // Equal-sized tiles and steady-state frames share one 16-byte upload.
-                let geometry = [vp.Width, vp.Height, 8.0 * scale_factor, 0.0];
+                let geometry = [vp.Width, vp.Height, 12.0 * scale_factor, 0.0];
                 if geometry != self.last_geometry {
                     self.tile_geometry.upload(&self.device, ctx, D3D11_BIND_CONSTANT_BUFFER, &geometry)?;
                     self.last_geometry = geometry;

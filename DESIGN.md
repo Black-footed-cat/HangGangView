@@ -1,26 +1,25 @@
-# HangGangView — Concept A, Obsidian Studio
+# HangGangView — Obsidian Hardware
 
-HangGangView is a lightweight Windows screen-sharing app for squads of one to four. Keep teammate feeds in the foreground. Use a single title bar and a floating dock, with no permanent sidebar. Keep animation time at zero and let input, network events and video frames wake the UI.
+HangGangView is a lightweight Windows screen-sharing app for squads of one to four. Keep teammate feeds in the foreground. Use a single frameless title bar and a floating top-lit glass capsule dock, with no permanent sidebar. Keep idle CPU at zero: animate only short interaction transitions (140–160ms) and let input, network events, and video frames wake the UI.
 
-## Palette and type
+## Palette and Typography
 
-- Use `#08080A` for the canvas, title bar, gutters and D3D11 tile-edge blend. The lobby card uses `#111115`, inputs use `#19191F`, and the tab track and active tab use `#18181E` and `#26262F`.
-- Dock buttons use `#1B1B21`, with `#24242C` on hover and `#2E2E38` when pressed. Popovers use `#16161B` with `#24242D` for selected rows. Keep white borders thin and translucent.
-- Use `#F4F4F6` for primary text and light actions, `#A6A6B2` for secondary text and `#8E8E9B` for hints. Green `#22C55E` signals connection or active audio. Red `#EF4444` marks local sharing. The stop button uses `#281517` with `#FECACA` text.
-- Use Malgun Gothic and Malgun Gothic Bold with Segoe UI fallback. Use Consolas or the built-in monospace face for F9, executable names, percentages and telemetry.
+- **Canvas & Void**: `#07080A` across the window background, title bar, stage gutters, and D3D11 tile-edge SDF blend.
+- **Top-Lit Glass Surfaces**: Cards (`#101217`), floating dock (`rgba(17, 20, 27, 95%)`), and popovers (`rgba(18, 21, 29, 97%)`) carry a faint top sheen gradient, thin perimeter hairline (`rgba(245, 247, 250, 7%)`), and a crisp top-edge specular hairline (`rgba(245, 247, 250, 12%)`).
+- **Inputs & Controls**: Recessed wells use `#0B0D12`; raised pills use `#181C25` (`#1F2430` hover, `#282E3D` active). Dock secondary controls stay borderless at rest and elevate only on hover or active state.
+- **Ink & Semantic Accents**: Primary text and solid primary CTAs use `#F5F7FA` (pressed `#DADFE8`); secondary labels use `#9CA3B2`; quiet hints use `#6E7585`. Muted mint `#3FCF8E` signals active connection and game audio; coral `#FF453A` marks live sharing and stop states (`rgba(255, 69, 58, 12%)` tint with `#FFD0CC` text).
+- **Fonts**: Embed **Pretendard** (`Regular`, `Medium`, `SemiBold`) directly in the binary so typography renders identically on every Windows machine without relying on Malgun Gothic. Use `Consolas` (with monospace fallback) for `F9` keycaps, executable names, percentages, and FPS/RTT telemetry.
 
-## Window and lobby
+## Window and Lobby
 
-- The frameless window defaults to 1180×720pt and supports 660×440pt. Reserve 6pt for DPI-scaled resizing. Double-clicking the draggable title area toggles maximize.
-- The 40pt title bar starts with an 18pt H mark and wordmark. In a room, show measured squad and live pills, then two 26pt ghost buttons with copy and logout icons before the 44pt window controls. Shorten labels below 920pt. Keep the copy button in place and show a green vector checkmark beside `복사됨` after copying.
-- Center a 420pt card with 14pt corners and 28pt padding below the title bar. A 20pt heading and subtitle lead into a 40pt nickname field and the `방 만들기` / `초대 코드로 입장` tabs. Use a full-width 42pt primary action. When an error is visible, add a 12pt gap and a 32pt error pill below the action.
-- The host and join cards are 316pt and 366pt tall, respectively. Hosting copies the invite and shows confirmation for three seconds. On short windows, compress the join card’s section gaps to fit the error pill while preserving 28pt of bottom padding. Selecting Join focuses the invite field for paste and Enter.
+- The frameless window defaults to `1180×720pt` and supports down to `660×440pt`, reserving `6pt` for DPI-scaled resize edges. Double-clicking the draggable title area toggles maximize.
+- The `42pt` title bar starts with a minimal dual-pane vector brand mark and `HangGangView` wordmark. In an active room, show borderless status readouts (`5pt` dot + low-saturation text) for squad count and live sharing state, followed by hover-only ghost actions (`초대 복사` / `복사됨` with mint check, `나가기`) before the `44pt` window controls.
+- Center a `404pt` top-lit glass card (`22pt` corners, `30pt` side padding) over a restrained obsidian top radial glow. No marketing subtitle copy. Inside: brand emblem + title, an animated sliding segmented control (`방 만들기` / `초대 코드 입장`), `44pt` nickname and optional invite fields, a solid `#F5F7FA` `46pt` primary CTA, and a `34pt` coral error pill when needed. Selecting Join focuses the invite field immediately for paste and Enter.
 
-## Stage and dock
+## Stage, Dock, and Popovers
 
-- Leave 10pt around the stage and 8pt between tiles. Center side-by-side feeds as a pair and place the third feed 8pt below both. Scale the 8pt SDF corners with DPI. Until a decoded frame arrives, show `연결 중…` and a neutral dot.
-- With no visible feeds, center four 96pt squad cards in a 560pt strip. Occupied cards show an initial, name and status. Dashed vacancies offer a text action to copy the invite.
-- Inset the name badge and hover controls by 10pt. The speaker toggles mute. The HUD shows FPS and RTT, volume, pause and focus. Keep the slider mounted through release, lock its drag coordinates and quantize gain in 1% steps.
-- Center the **631×48pt floating capsule** 14pt above the bottom, with 12pt corners, a 95% opaque `#121216` background and 6pt padding. Below 820pt it measures 537×48pt. The 36pt controls show start or stop with an F9 keycap, source, quality, game audio and mixer.
-- On entry, preselect a single valid allowlisted game without starting capture. F9 starts or stops sharing. If there is no valid selection or unique game, F9 opens the source picker and selecting a window starts sharing. Opening the picker manually while idle only selects a source.
-- Source and quality popovers stay above the dock and consume outside clicks. The in-place mixer keeps the same bottom edge, grows to 58pt tall with 46pt slots and uses up to 760pt of width. It retains sharing, up to three peer controls with gain, mute and pause/resume, and a close button. Escape closes the current panel before leaving focus.
+- Leave `10pt` around the stage and `8pt` between tiles. Render D3D11 video tiles with `12pt` DPI-scaled SDF rounded corners. Until the first frame arrives, show a quiet `#0B0D12` tile with a `5pt` muted dot and `연결 중`.
+- With no active video feeds, center four `108pt` squircle member cards (`16pt` corners) across up to `480pt`. Occupied cards show a ringed initial avatar, name, and `5pt` status dot; empty slots use soft recessed squircles with a centered `+` and `초대` action (no dashed borders). Below: one quiet title and one compact `F9` hint line.
+- Inset tile badges and hover controls by `10pt`. Bottom-left frosted pills (`14pt` radius) show a `5pt` mint dot, name, and inline mute when audio is live. Top-right hover HUDs fade smoothly (`140ms`) and expose FPS/RTT telemetry, mute, mint-filled volume slider, pause/resume, and focus toggle.
+- Center the **640×52pt floating glass capsule dock** (`548×52pt` below `820pt`, `16pt` corners) `16pt` above the bottom edge. Inside: monochrome/coral Share CTA with `F9` keycap, hairline divider, and borderless Source, Quality, Game Audio (mint-tinted when active), and Mixer controls.
+- Source (`376pt`) and Quality (`156pt`) popovers float `8pt` above the dock as top-lit glass cards and consume outside clicks. In-place Mixer keeps the same bottom edge, expands to `64pt` tall (up to `760pt` wide), and hosts per-peer gain, mute, and pause controls alongside Share and Close. `Esc` closes popovers/mixer before leaving focus.

@@ -283,19 +283,23 @@ impl Feed {
 fn load_fonts() -> Vec<(&'static str, Vec<u8>)> {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
     let font_dir = PathBuf::from(windir).join("Fonts");
-    let mut fonts = Vec::new();
-    for (name, file) in [
-        ("Segoe UI", "segoeui.ttf"),
-        ("Consolas", "consola.ttf"),
-        ("Malgun Gothic Bold", "malgunbd.ttf"),
-        ("Malgun Gothic", "malgun.ttf"),
-    ] {
-        match fs::read(font_dir.join(file)) {
-            Ok(data) => fonts.push((name, data)),
-            Err(error) if file == "malgun.ttf" => {
-                tracing::warn!(%error, "malgun.ttf unavailable, using fallback fonts");
-            }
-            Err(_) => {}
+    let mut fonts = vec![
+        (
+            "Pretendard-Regular",
+            include_bytes!("../assets/fonts/Pretendard-Regular.ttf").to_vec(),
+        ),
+        (
+            "Pretendard-Medium",
+            include_bytes!("../assets/fonts/Pretendard-Medium.ttf").to_vec(),
+        ),
+        (
+            "Pretendard-SemiBold",
+            include_bytes!("../assets/fonts/Pretendard-SemiBold.ttf").to_vec(),
+        ),
+    ];
+    for (name, file) in [("Segoe UI", "segoeui.ttf"), ("Consolas", "consola.ttf")] {
+        if let Ok(data) = fs::read(font_dir.join(file)) {
+            fonts.push((name, data));
         }
     }
     fonts
@@ -1244,9 +1248,9 @@ mod snapshots {
         for (name, bytes) in &fonts {
             println!("Loaded {name} ({} bytes)", bytes.len());
         }
-        for required in ["Malgun Gothic", "Malgun Gothic Bold", "Consolas"] {
+        for required in ["Pretendard-Regular", "Pretendard-Medium", "Pretendard-SemiBold", "Consolas"] {
             ensure!(fonts.iter().any(|(name, data)| *name == required && !data.is_empty()),
-                    "Missing Windows font {required}");
+                    "Missing font {required}");
         }
         let ctx = egui::Context::default();
         ui::apply_theme(&ctx, fonts);
@@ -1258,11 +1262,13 @@ mod snapshots {
         let (width, height) = renderer.dimensions();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32));
         let mut rgba = Vec::new();
-        // Settle layout and upload the atlas before hit-testing the final frame.
+        // Settle layout, font atlas, and short UI transitions before capturing.
         // Explicitly clear the previous capture's pointer, including after the HUD.
-        for pointer in [None, pointer_pos] {
+        let base_time = ctx.input(|i| i.time);
+        for (offset, pointer) in [(0.016, None), (0.032, pointer_pos), (0.60, pointer_pos)] {
             let input = RawInput {
                 screen_rect: Some(screen),
+                time: Some(base_time + offset),
                 events: vec![pointer.map_or(Event::PointerGone, Event::PointerMoved)],
                 ..Default::default()
             };

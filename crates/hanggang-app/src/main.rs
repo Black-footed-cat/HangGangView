@@ -45,14 +45,16 @@ use windows::Win32::{
             DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
         },
         Gdi::{
-            ClientToScreen, MonitorFromPoint, BITMAPINFOHEADER, BI_RGB, MONITOR_DEFAULTTONEAREST,
+            ClientToScreen, CreateRectRgn, DeleteObject, GetWindowRgn, MonitorFromPoint,
+            MonitorFromWindow, BITMAPINFOHEADER, BI_RGB, GDI_REGION_TYPE, MONITOR_DEFAULTTONEAREST,
+            MONITOR_DEFAULTTONULL,
         },
     },
     System::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
         DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
         Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
-        Threading::{CreateMutexW, GetCurrentThreadId},
+        Threading::{CreateMutexW, GetCurrentProcessId, GetCurrentThreadId},
     },
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
@@ -61,7 +63,9 @@ use windows::Win32::{
             VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
         },
         WindowsAndMessaging::{
-            FindWindowW, GetClientRect, GetCursorPos, GetMessageW, IsIconic, MessageBoxW, PeekMessageW,
+            FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindow,
+            GetWindowLongW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MessageBoxW, PeekMessageW,
+            GWL_EXSTYLE, GW_HWNDNEXT, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
             PostThreadMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, MB_ICONERROR,
             MB_OK, MSG, PM_NOREMOVE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
             SW_RESTORE, WM_HOTKEY, WM_QUIT,
@@ -91,12 +95,14 @@ use video_codec::{
 };
 use windows_capture::{
     capture_monitor_thumbnail, capture_window_thumbnail, enumerate_windows, is_auto_share_game_exe,
-    monitor_info, valid_target,
+    monitor_info, uncloaked, valid_target,
     AcquireOutcome, CaptureTarget, WgcCapturer,
 };
 use worker::{DecoderOutput, Worker};
 
 const HIDE_PAUSE_GRACE: Duration = Duration::from_secs(2);
+const OCCLUSION_INTERVAL: Duration = Duration::from_millis(250);
+const MIN_PRESENT_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 const KEYFRAME_RETRY: Duration = Duration::from_millis(750);
 const STALE_THRESHOLD: Duration = Duration::from_millis(2500);
 const PIP_SIZE: LogicalSize<u32> = LogicalSize { width: 440, height: 248 };
@@ -214,6 +220,7 @@ struct CaptureWorker {
     keyframe: Arc<AtomicBool>,
     preview: PreviewSlot,
     preview_seq: Arc<AtomicU64>,
+    first_frame: Arc<AtomicBool>,
     last_preview_seq: u64,
     preset: StreamPreset,
     preset_changes: std::sync::mpsc::Receiver<StreamPreset>,
@@ -226,17 +233,22 @@ impl CaptureWorker {
         preset: StreamPreset,
         tx: mpsc::Sender<NetCommand>,
         preview_signals: Arc<PreviewSignals>,
-        active_receivers: Arc<AtomicUsize>,
+        initial_mode: CaptureMode,
         proxy: EventLoopProxy<AppWake>,
     ) -> Result<Self> {
         let keyframe = Arc::new(AtomicBool::new(true));
         let reduce_quality = Arc::new(AtomicBool::new(false));
         let preview = Arc::new(Mutex::new(None));
         let preview_seq = Arc::new(AtomicU64::new(0));
+        let first_frame = Arc::new(AtomicBool::new(false));
+        // sync_share publishes the receiver count after queuing stream metadata.
+        let active_receivers = Arc::new(AtomicUsize::new(0));
         let (preset_tx, preset_changes) = std::sync::mpsc::channel();
         let pump = CapturePump {
             reduce_quality: reduce_quality.clone(),
             preview_seq: preview_seq.clone(),
+            first_frame: first_frame.clone(),
+            wait_for_restore: initial_mode == CaptureMode::AwaitRestore,
             preview_signals,
             active_receivers: active_receivers.clone(),
             proxy,
@@ -258,6 +270,7 @@ impl CaptureWorker {
             preview,
             preview_seq,
             last_preview_seq: 0,
+            first_frame,
             preset,
             preset_changes,
         })
@@ -284,6 +297,8 @@ struct CapturePump {
     active_receivers: Arc<AtomicUsize>,
     reduce_quality: Arc<AtomicBool>,
     preview_seq: Arc<AtomicU64>,
+    first_frame: Arc<AtomicBool>,
+    wait_for_restore: bool,
     preview_signals: Arc<PreviewSignals>,
     proxy: EventLoopProxy<AppWake>,
     preset_tx: std::sync::mpsc::Sender<StreamPreset>,
@@ -306,19 +321,44 @@ fn step_up_preset(current: StreamPreset, target: StreamPreset) -> Option<StreamP
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureMode {
     Idle,
+    AwaitRestore,
     PreviewOnly(u32),
     EncodeAndPreview(u32),
 }
 
 impl CaptureMode {
-    fn select(receivers: usize, preview_demand: bool, preset: StreamPreset) -> Self {
-        if receivers > 0 {
+    fn select(
+        receivers: usize, preview_demand: bool, waiting_for_restore: bool, preset: StreamPreset,
+    ) -> Self {
+        if waiting_for_restore {
+            Self::AwaitRestore
+        } else if receivers > 0 {
             Self::EncodeAndPreview(preset.fps())
         } else if preview_demand {
             Self::PreviewOnly(preset.fps().min(30))
         } else {
             Self::Idle
         }
+    }
+
+    fn needs_audio(self, listeners: usize, failed: bool) -> bool {
+        self != Self::AwaitRestore && listeners > 0 && !failed
+    }
+
+    fn encoder_receivers(self, receivers: usize) -> usize {
+        if matches!(self, Self::EncodeAndPreview(_)) { receivers } else { 0 }
+    }
+}
+
+fn stream_metadata(
+    preset: StreamPreset, video_live: bool, audio_live: bool, waiting_for_restore: bool,
+) -> NetCommand {
+    NetCommand::UpdateLocalStreamMeta {
+        video_live: video_live && !waiting_for_restore,
+        audio_live: audio_live && !waiting_for_restore,
+        width: preset.width(),
+        height: preset.height(),
+        fps: preset.fps(),
     }
 }
 
@@ -402,6 +442,7 @@ impl CapturePump {
         let mut pending_fresh = false;
         let mut previous_receivers = 0;
         let mut previous_preview = false;
+        let mut waiting_for_restore = self.wait_for_restore;
         while !stop.load(Ordering::Acquire) {
             let now = Instant::now();
             let receivers = self.active_receivers.load(Ordering::Acquire);
@@ -427,10 +468,6 @@ impl CapturePump {
                     pending_fresh = last.is_some();
                     self.reduce_quality.store(false, Ordering::Release);
                 }
-                if !preview_needed {
-                    thread::park();
-                    continue;
-                }
             } else if encoder.is_none() {
                 preview_only = None;
                 let (mut opened, actual) = self.open_encoder(preset, cpu, receivers)?;
@@ -444,6 +481,15 @@ impl CapturePump {
             if stop.load(Ordering::Acquire) || self.active_receivers.load(Ordering::Acquire) != receivers {
                 continue;
             }
+            let mode = CaptureMode::select(receivers, preview_needed, waiting_for_restore, preset);
+            let fps = match mode {
+                CaptureMode::Idle => {
+                    thread::park();
+                    continue;
+                }
+                CaptureMode::AwaitRestore => 30,
+                CaptureMode::PreviewOnly(fps) | CaptureMode::EncodeAndPreview(fps) => fps,
+            };
             let poll_only = now < deadline;
             if poll_only {
                 let remaining = deadline - now;
@@ -459,12 +505,23 @@ impl CapturePump {
                 ensure!(valid_target(&self.target), "공유 대상을 더 이상 사용할 수 없습니다");
                 match capture.acquire()? {
                     AcquireOutcome::Frame(frame) => {
+                        if waiting_for_restore {
+                            waiting_for_restore = false;
+                            self.first_frame.store(true, Ordering::Release);
+                            let _ = self.proxy.send_event(AppWake::DecodedFrame);
+                        }
                         if last.is_none() {
                             self.keyframe.store(true, Ordering::Release);
                             keyframe_at = now;
                         }
                         last = Some(frame);
                         pending_fresh = true;
+                    }
+                    AcquireOutcome::Empty if capture.pending() => {
+                        // Never encode a cached pre-minimize frame for a new viewer.
+                        // The next fresh frame will also trigger an IDR.
+                        last = None;
+                        pending_fresh = false;
                     }
                     AcquireOutcome::Empty => {}
                     AcquireOutcome::Resized => {
@@ -474,12 +531,12 @@ impl CapturePump {
                     }
                     AcquireOutcome::Closed => bail!("공유 대상을 더 이상 사용할 수 없습니다"),
                 }
-                let mode = CaptureMode::select(receivers, preview_needed, preset);
-                let fps = match mode {
-                    CaptureMode::Idle => continue,
-                    CaptureMode::PreviewOnly(fps) | CaptureMode::EncodeAndPreview(fps) => fps,
-                };
                 let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+                if mode == CaptureMode::AwaitRestore {
+                    // Poll at 30 Hz until a frame arrives, then recheck demand immediately.
+                    deadline = if waiting_for_restore { now + interval } else { now };
+                    continue;
+                }
                 if matches!(mode, CaptureMode::PreviewOnly(_)) {
                     deadline = now + interval;
                     if let Some(frame) = last.as_ref().filter(|_| pending_fresh) {
@@ -779,7 +836,9 @@ impl Feed {
         if pause {
             self.reset();
         }
-        self.last_kf_request = None;
+        // SetVideoPaused(false) already triggers an IDR at the sender. Only
+        // request another after the normal recovery deadline if it is lost.
+        self.last_kf_request = (!pause && live).then_some(now);
         Some(pause)
     }
 
@@ -980,8 +1039,6 @@ enum WebAction {
         spotlight_ratio: Option<f32>,
         minimal_hud: Option<bool>,
         dock_auto_hide: Option<bool>,
-        #[serde(default)]
-        focus_audio: Option<bool>,
     },
     #[serde(rename_all = "camelCase")]
     TileRects {
@@ -1039,7 +1096,6 @@ struct UiStatePatch {
     spotlight_ratio: f32,
     minimal_hud: bool,
     dock_auto_hide: bool,
-    focus_audio: bool,
     share_hotkey_vk: u16,
     pip_hotkey_vk: u16,
     selected_window_id: isize,
@@ -1059,7 +1115,7 @@ struct UiSavedSquad {
     last_used: String,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UiWindow {
     id: isize,
@@ -1068,6 +1124,7 @@ struct UiWindow {
     exe: String,
     game: bool,
     is_monitor: bool,
+    is_minimized: bool,
 }
 
 #[derive(Serialize)]
@@ -1211,6 +1268,89 @@ fn client_bounds(hwnd: isize) -> Option<RECT> {
     rect.top += origin.y;
     rect.bottom += origin.y;
     Some(rect)
+}
+
+fn fullscreen_coverage(fg: RECT, video: RECT, monitor: RECT) -> bool {
+    if video.left >= video.right || video.top >= video.bottom
+        || fg.left > video.left || fg.top > video.top
+        || fg.right < video.right || fg.bottom < video.bottom
+    {
+        return false;
+    }
+    // Only the intersection counts, even for a window spanning multiple displays.
+    let width = fg.right.min(monitor.right) - fg.left.max(monitor.left);
+    let height = fg.bottom.min(monitor.bottom) - fg.top.max(monitor.top);
+    let area = i64::from(monitor.right - monitor.left) * i64::from(monitor.bottom - monitor.top);
+    width > 0 && height > 0 && i64::from(width) * i64::from(height) * 100 >= area * 98
+}
+
+fn has_explicit_region(kind: GDI_REGION_TYPE) -> bool {
+    // GetWindowRgn returns ERROR (0) for ordinary windows without a clip region.
+    // Even a rectangular region can leave part of the viewer exposed.
+    kind.0 != 0
+}
+
+fn fullscreen_above(video_hwnd: isize) -> bool {
+    let video = HWND(video_hwnd as _);
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut pid = 0;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        let excluded = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0;
+        if pid == 0 || pid == GetCurrentProcessId() || !IsWindowVisible(fg).as_bool()
+            || IsIconic(fg).as_bool() || !uncloaked(fg)
+            || GetWindowLongW(fg, GWL_EXSTYLE) as u32 & excluded != 0
+        {
+            return false;
+        }
+        let monitor = MonitorFromWindow(video, MONITOR_DEFAULTTONULL);
+        if monitor.0.is_null() || MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) != monitor {
+            return false;
+        }
+        let (Some(display), Some(front), Some(back)) = (
+            monitor_info(monitor), client_bounds(fg.0 as isize), client_bounds(video_hwnd),
+        ) else { return false };
+        if !fullscreen_coverage(front, back, display.monitorInfo.rcMonitor) {
+            return false;
+        }
+
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if region.is_invalid() {
+            return false;
+        }
+        let kind = GetWindowRgn(fg, region);
+        let _ = DeleteObject(region);
+        if has_explicit_region(kind) {
+            return false;
+        }
+
+        // Bound the walk in case the desktop's Z order changes during enumeration.
+        let mut window = fg;
+        for _ in 0..512 {
+            let Ok(next) = GetWindow(window, GW_HWNDNEXT) else { return false };
+            if next == video {
+                return GetForegroundWindow() == fg;
+            }
+            window = next;
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct OcclusionTracker {
+    occluded_since: Option<Instant>,
+    next_poll: Option<Instant>,
+}
+
+impl OcclusionTracker {
+    fn update(&mut self, now: Instant, covered: bool, pip_mode: bool) -> bool {
+        if pip_mode || !covered {
+            self.occluded_since = None;
+            return false;
+        }
+        now.duration_since(*self.occluded_since.get_or_insert(now)) >= HIDE_PAUSE_GRACE
+    }
 }
 
 fn webview_data_dir() -> PathBuf {
@@ -1653,6 +1793,14 @@ fn hotkey_pressed(state: i16, modified: bool, hotkey_down: &mut bool) -> bool {
     pressed && !modified
 }
 
+// None means request a redraw now. Only ordinary frame updates may wait.
+fn present_deadline(now: Instant, last: Option<Instant>, structural: bool) -> Option<Instant> {
+    if structural {
+        return None;
+    }
+    last.map(|at| at + MIN_PRESENT_INTERVAL).filter(|deadline| now < *deadline)
+}
+
 fn eligible_remote(peer: &RemotePeer) -> bool {
     peer.video_live && !peer.video_paused_by_me
 }
@@ -1663,25 +1811,6 @@ fn focused_remote(room: &ActiveRoom) -> Option<&PeerId> {
         return None;
     }
     room.peers.iter().find(|p| &p.id == id && eligible_remote(p)).map(|p| &p.id)
-}
-
-fn primary_remote<'a>(
-    room: &'a ActiveRoom, pip_mode: bool, pip_peer: Option<&PeerId>, spotlight_main: Option<&str>,
-) -> Option<&'a PeerId> {
-    let eligible = |id: &str| {
-        room.peers.iter().find(|p| p.id.0 == id && eligible_remote(p)).map(|p| &p.id)
-    };
-    let first = || room.peers.iter().find(|p| eligible_remote(p)).map(|p| &p.id);
-    if pip_mode {
-        return pip_peer.and_then(|id| eligible(&id.0)).or_else(|| focused_remote(room)).or_else(first);
-    }
-    if matches!(&room.layout, LayoutMode::Focused(id) if id.0 == "__self__") {
-        return None;
-    }
-    focused_remote(room).or_else(|| match spotlight_main {
-        None | Some("__self__") => None,
-        Some(id) => eligible(id).or_else(first),
-    })
 }
 
 fn visible_in_room(
@@ -1697,7 +1826,10 @@ fn visible_in_room(
         return false;
     }
     if pip_mode {
-        return primary_remote(room, true, pip_peer_id, None) == Some(peer_id);
+        let selected = pip_peer_id.filter(|id| eligible(id))
+            .or_else(|| focused_remote(room))
+            .or_else(|| room.peers.iter().find(|p| eligible_remote(p)).map(|p| &p.id));
+        return selected == Some(peer_id);
     }
     if spotlight {
         return true;
@@ -1718,6 +1850,7 @@ struct App {
     pending_room_secret: Option<[u8; 16]>,
     last_error: Option<String>,
     notice: Option<(String, Instant)>,
+    waiting_for_restore: bool,
     live: bool,
     master_muted: bool,
     audio_failed: bool,
@@ -1755,6 +1888,10 @@ struct App {
     last_telemetry_push: Instant,
     upload_mbps: f32,
     minimized: bool,
+    occluded: bool,
+    occlusion: OcclusionTracker,
+    video_dirty: bool,
+    last_present: Option<Instant>,
     hotkeys: Option<GlobalHotkeys>,
     listening_hotkeys: bool,
     share_down: bool,
@@ -1780,6 +1917,7 @@ impl App {
             pending_room_secret: None,
             last_error: config_error,
             notice: None,
+            waiting_for_restore: false,
             live: false,
             master_muted: false,
             audio_failed: false,
@@ -1817,6 +1955,10 @@ impl App {
             last_telemetry_push: now,
             upload_mbps: 0.0,
             minimized: false,
+            occluded: false,
+            occlusion: OcclusionTracker::default(),
+            video_dirty: false,
+            last_present: None,
             hotkeys: None,
             listening_hotkeys: false,
             share_down: false,
@@ -1831,12 +1973,25 @@ impl App {
         self.ui_dirty = true;
     }
 
-    fn redraw_video(&self) {
-        if let Some(desktop) = &self.desktop {
-            if !self.minimized {
-                desktop.video_window.request_redraw();
-            }
+    fn video_suspended(&self) -> bool {
+        self.minimized || (self.occluded && !self.pip_mode)
+    }
+
+    fn schedule_present(&self, now: Instant, structural: bool) -> Option<Instant> {
+        let desktop = self.desktop.as_ref()?;
+        if self.video_suspended() {
+            return None;
         }
+        let deadline = present_deadline(now, self.last_present, structural);
+        if deadline.is_none() {
+            desktop.video_window.request_redraw();
+        }
+        deadline
+    }
+
+    fn redraw_video(&self) {
+        // Geometry, visibility and other structural changes bypass frame pacing.
+        let _ = self.schedule_present(Instant::now(), true);
     }
 
     fn save(&mut self) {
@@ -1887,14 +2042,10 @@ impl App {
     }
 
     fn metadata(&mut self) {
-        let preset = self.active_preset();
-        self.control(NetCommand::UpdateLocalStreamMeta {
-            video_live: self.live && self.graphics_retry_at.is_none(),
-            audio_live: self.audio.is_some(),
-            width: preset.width(),
-            height: preset.height(),
-            fps: preset.fps(),
-        });
+        self.control(stream_metadata(
+            self.active_preset(), self.live && self.graphics_retry_at.is_none(),
+            self.audio.is_some(), self.waiting_for_restore,
+        ));
     }
 
     fn has_eligible_remote_peer(&self) -> bool {
@@ -1902,7 +2053,7 @@ impl App {
     }
 
     fn preview_demand(&self) -> bool {
-        if self.minimized || !self.config.self_preview {
+        if self.video_suspended() || !self.config.self_preview {
             return false;
         }
         if self.pip_mode {
@@ -1927,10 +2078,10 @@ impl App {
     fn stop(&mut self) {
         self.start_after_select = false;
         self.live = false;
+        self.waiting_for_restore = false;
         if let RoomState::Active(room) = &mut self.room {
             if matches!(&room.layout, LayoutMode::Focused(id) if id.0 == "__self__") {
                 room.layout = LayoutMode::AutoGrid;
-                self.sync_audio();
             }
         }
         self.sync_preview_visibility();
@@ -1947,7 +2098,6 @@ impl App {
     fn active_audio_target(&self) -> Option<&CaptureTarget> {
         let target = self.selected.as_ref()?;
         if target.is_monitor {
-            // Minimized windows disappear from the picker but retain their HWND and PID.
             self.audio_source.as_ref().filter(|source| valid_target(source))
         } else {
             (self.config.share_game_audio && target.pid != 0).then_some(target)
@@ -1982,7 +2132,9 @@ impl App {
         }
         let target = self.selected.as_ref().context("공유할 창이나 모니터를 선택하세요")?;
         ensure!(valid_target(target), "선택한 공유 대상을 찾을 수 없습니다");
-        let mode = CaptureMode::select(self.receivers, self.preview_demand(), self.config.preset);
+        let mode = CaptureMode::select(
+            self.receivers, self.preview_demand(), self.waiting_for_restore, self.config.preset,
+        );
         let renderer = self.desktop.as_ref().and_then(|d| d.renderer.as_ref());
         if mode == CaptureMode::Idle {
             self.capture = None;
@@ -1994,13 +2146,13 @@ impl App {
                 self.config.preset,
                 self.tx.clone(),
                 self.preview_signals.clone(),
-                Arc::new(AtomicUsize::new(self.receivers)),
+                mode,
                 self.proxy.clone(),
             )?);
             self.upload_mbps = 0.0;
         }
         let audio_pid = self.active_audio_target().map_or(0, |source| source.pid);
-        if audio_pid == 0 || self.audio_receivers == 0 || self.audio_failed {
+        if audio_pid == 0 || !mode.needs_audio(self.audio_receivers, self.audio_failed) {
             self.audio = None;
         } else if self.audio.is_none() {
             self.audio = Some(GameAudioCapturer::start(
@@ -2008,6 +2160,14 @@ impl App {
             )?);
         }
         self.metadata();
+        // The network counts unpaused peers even while video_live is false. Keep
+        // the encoder gated until the restored source has been announced.
+        if let Some(capture) = &self.capture {
+            let receivers = mode.encoder_receivers(self.receivers);
+            if capture.active_receivers.swap(receivers, Ordering::AcqRel) != receivers {
+                capture.worker.wake();
+            }
+        }
         Ok(())
     }
 
@@ -2037,6 +2197,7 @@ impl App {
         }
         if self.selected.is_some() {
             self.live = true;
+            self.waiting_for_restore = self.selected.as_ref().is_some_and(CaptureTarget::minimized_now);
             if self.selected.as_ref().is_some_and(|w| w.is_monitor) {
                 self.invalidate_thumbnails();
             }
@@ -2065,10 +2226,11 @@ impl App {
         if self.selected.as_ref().is_none_or(|old| old.hwnd != hwnd || old.is_monitor != is_monitor) {
             self.audio_source = None;
         }
-        self.selected = Some(target);
         if start_after_select {
             self.live = matches!(self.room, RoomState::Active(_));
         }
+        self.waiting_for_restore = self.live && target.minimized_now();
+        self.selected = Some(target);
         if self.live && is_monitor {
             self.invalidate_thumbnails();
         }
@@ -2123,6 +2285,8 @@ impl App {
     }
 
     fn clear_session(&mut self) {
+        self.clear_occlusion();
+        self.video_dirty = false;
         self.hotkeys = None;
         self.listening_hotkeys = false;
         self.notice = None;
@@ -2147,6 +2311,7 @@ impl App {
         self.tile_rects.clear();
         self.pending_tile_layout = None;
         self.live = false;
+        self.waiting_for_restore = false;
         self.sync_preview_visibility();
         self.audio_failed = false;
         self.upload_mbps = 0.0;
@@ -2176,29 +2341,17 @@ impl App {
 
     fn peer_is_visible(&self, peer_id: &PeerId) -> bool {
         let RoomState::Active(room) = &self.room else { return false };
-        !self.minimized && visible_in_room(
+        !self.video_suspended() && visible_in_room(
             room, peer_id, self.pip_mode, self.pip_peer_id.as_ref(),
             self.config.view_layout == "spotlight",
-            self.live && self.config.self_preview,
+            self.live,
         )
-    }
-
-    fn active_focus_audio_peer(&self) -> Option<&PeerId> {
-        if !self.config.focus_audio {
-            return None;
-        }
-        let RoomState::Active(room) = &self.room else { return None };
-        // The first displayed tile also reflects the user's per-room order.
-        let main = (self.config.view_layout == "spotlight")
-            .then(|| self.tile_rects.first().map_or("", |r| r.peer_id.as_str()));
-        primary_remote(room, self.pip_mode, self.pip_peer_id.as_ref(), main)
     }
 
     fn apply_gains(&self) {
         let (Some(mixer), RoomState::Active(room)) = (&self.mixer, &self.room) else { return };
-        let focus = self.active_focus_audio_peer();
         for peer in room.peers.iter().filter(|peer| peer.audio_live) {
-            apply_gain(mixer, peer, self.master_muted, focus);
+            apply_gain(mixer, peer, self.master_muted);
         }
     }
 
@@ -2208,11 +2361,10 @@ impl App {
     }
 
     fn sync_audio_subscriptions(&mut self) {
-        let focus = self.active_focus_audio_peer().cloned();
         let RoomState::Active(room) = &self.room else { return };
         for peer in &room.peers {
             let Some(feed) = self.feeds.get_mut(&peer.id) else { continue };
-            let muted = effective_muted(peer, self.master_muted, focus.as_ref());
+            let muted = effective_muted(peer, self.master_muted);
             if let Some(paused) = feed.update_audio_subscription(muted) {
                 self.controls.push_back(NetCommand::SetPeerAudioPaused {
                     peer_id: peer.id.clone(), paused,
@@ -2228,19 +2380,13 @@ impl App {
         for peer in &room.peers {
             let id = &peer.id;
             let visible = self.peer_is_visible(id);
-            let immediate = self.minimized || peer.video_paused_by_me;
+            let immediate = self.video_suspended() || peer.video_paused_by_me;
             let Some(feed) = self.feeds.get_mut(id) else { continue };
             let Some(paused) = feed.update_subscription(now, immediate, peer.video_live, visible)
             else { continue };
 
             changed = true;
             self.controls.push_back(NetCommand::SetPeerVideoPaused { peer_id: id.clone(), paused });
-            if !paused && peer.video_live {
-                self.controls.push_back(NetCommand::RequestKeyframe { peer_id: id.clone() });
-                // The reliable control queue already owns this request. Avoid
-                // another one from poll_video until the normal retry deadline.
-                feed.last_kf_request = Some(now);
-            }
         }
         if changed {
             self.flush_controls();
@@ -2250,7 +2396,6 @@ impl App {
     }
 
     fn peer_visibility_changed(&mut self, previous_demand: bool) {
-        self.sync_audio();
         self.sync_video_subscriptions(Instant::now());
         if self.live && previous_demand != self.preview_demand() {
             self.share_changed();
@@ -2263,15 +2408,11 @@ impl App {
         }
         self.pip_mode = enabled;
         self.pip_peer_id = None;
-        self.sync_audio();
-        self.sync_video_subscriptions(Instant::now());
+        self.clear_occlusion();
         if let Some(d) = &mut self.desktop {
             d.set_pip(enabled, &mut self.config);
         }
-        if self.live {
-            self.share_changed();
-        }
-        self.mark_ui_dirty();
+        self.sync_suspension();
     }
 
     fn minimize(&mut self, minimized: bool) {
@@ -2279,18 +2420,42 @@ impl App {
             return;
         }
         self.minimized = minimized;
+        self.clear_occlusion();
+        self.sync_suspension();
+    }
+
+    fn clear_occlusion(&mut self) -> bool {
+        self.occlusion = OcclusionTracker::default();
+        std::mem::take(&mut self.occluded)
+    }
+
+    fn poll_occlusion(&mut self, now: Instant) {
+        if self.minimized || self.pip_mode || self.occlusion.next_poll.is_some_and(|at| now < at) {
+            return;
+        }
+        self.occlusion.next_poll = Some(now + OCCLUSION_INTERVAL);
+        let covered = self.desktop.as_ref().is_some_and(|d| fullscreen_above(d.video_hwnd));
+        let occluded = self.occlusion.update(now, covered, self.pip_mode);
+        if self.occluded != occluded {
+            self.occluded = occluded;
+            self.sync_suspension();
+        }
+    }
+
+    fn sync_suspension(&mut self) {
         self.sync_video_subscriptions(Instant::now());
-        if minimized {
+        self.video_dirty = false;
+        if self.video_suspended() {
             if let Some(renderer) = self.desktop.as_mut().and_then(|d| d.renderer.as_mut()) {
                 renderer.release_tiles();
             }
+        }
+        if self.live && self.preview_signals.demand.load(Ordering::Acquire) != self.preview_demand() {
+            self.share_changed();
         } else {
             self.mark_ui_dirty();
+            self.redraw_video();
         }
-        if self.live {
-            self.share_changed();
-        }
-        self.redraw_video();
     }
 
     fn gain(&mut self, id: &PeerId, volume: Option<f32>) {
@@ -2305,7 +2470,7 @@ impl App {
             }
         }
         if let (Some(mixer), Some(peer)) = (&self.mixer, self.peer(id).filter(|p| p.audio_live)) {
-            apply_gain(mixer, peer, self.master_muted, self.active_focus_audio_peer());
+            apply_gain(mixer, peer, self.master_muted);
         }
         // The slider already owns its current value. Avoid a structural push on every drag step.
         if volume.is_none() {
@@ -2566,7 +2731,6 @@ impl App {
             WebAction::SetPipPeer { peer_id } => {
                 if self.pip_mode {
                     self.pip_peer_id = peer_id.map(PeerId);
-                    self.sync_audio();
                     self.sync_video_subscriptions(Instant::now());
                 }
             }
@@ -2627,7 +2791,7 @@ impl App {
             WebAction::Gain { peer_id, gain } => self.gain(&PeerId(peer_id), Some(gain)),
             WebAction::SetViewPrefs {
                 view_layout, split_direction, video_fit, include_self_in_grid,
-                split_ratio, spotlight_ratio, minimal_hud, dock_auto_hide, focus_audio,
+                split_ratio, spotlight_ratio, minimal_hud, dock_auto_hide,
             } => {
                 let previous_demand = self.preview_demand();
                 let c = &mut self.config;
@@ -2642,7 +2806,6 @@ impl App {
                 c.spotlight_ratio = spotlight_ratio.unwrap_or(c.spotlight_ratio);
                 c.minimal_hud = minimal_hud.unwrap_or(c.minimal_hud);
                 c.dock_auto_hide = dock_auto_hide.unwrap_or(c.dock_auto_hide);
-                c.focus_audio = focus_audio.unwrap_or(c.focus_audio);
                 c.normalize_view();
                 if let Some(fit) = video_fit.filter(|fit| *fit != c.video_fit) {
                     c.video_fit = fit;
@@ -2672,12 +2835,7 @@ impl App {
         };
         let size = renderer.dimensions();
         if let Some((_, rects)) = self.pending_tile_layout.take_if(|(vp, _)| viewport_matches(*vp, size)) {
-            let main_changed = self.config.focus_audio && self.config.view_layout == "spotlight"
-                && self.tile_rects.first().map(|r| &r.peer_id) != rects.first().map(|r| &r.peer_id);
             self.tile_rects = rects;
-            if main_changed {
-                self.sync_audio();
-            }
             self.tile_viewport = size;
             self.sync_preview_visibility();
             self.redraw_video();
@@ -2778,6 +2936,7 @@ impl App {
                 exe: w.exe_name.clone(),
                 game: w.is_game_priority,
                 is_monitor: w.is_monitor,
+                is_minimized: w.is_minimized,
             })
             .collect();
         let active_audio = self.active_audio_target();
@@ -2790,7 +2949,13 @@ impl App {
             squad_name,
             nickname: self.config.nickname.clone(),
             error: self.last_error.clone().unwrap_or_default(),
-            notice: self.notice.as_ref().map(|(text, _)| text.clone()).unwrap_or_default(),
+            notice: if let Some((text, _)) = &self.notice {
+                text.clone()
+            } else if self.waiting_for_restore {
+                "최소화된 창입니다 · 게임으로 돌아가면 공유가 시작됩니다".into()
+            } else {
+                String::new()
+            },
             live: self.live,
             preset: self.active_preset(),
             bitrate_mbps: format!("{:.1}", self.upload_mbps / self.receivers.max(1) as f32),
@@ -2815,7 +2980,6 @@ impl App {
             spotlight_ratio: self.config.spotlight_ratio,
             minimal_hud: self.config.minimal_hud,
             dock_auto_hide: self.config.dock_auto_hide,
-            focus_audio: self.config.focus_audio,
             share_hotkey_vk: self.config.share_hotkey_vk,
             pip_hotkey_vk: self.config.pip_hotkey_vk,
             selected_is_monitor: self.selected.as_ref().is_some_and(|w| w.is_monitor),
@@ -2907,6 +3071,7 @@ impl App {
                 if self.pip_peer_id.as_ref() == Some(&peer_id) {
                     self.pip_peer_id = None;
                 }
+                self.sync_audio();
                 self.peer_visibility_changed(previous_demand);
                 if let Some(mixer) = &self.mixer {
                     mixer.remove_peer(&peer_id);
@@ -2945,6 +3110,7 @@ impl App {
                         }
                     }
                 }
+                self.sync_audio();
                 self.peer_visibility_changed(previous_demand);
                 self.release_idle_mixer();
                 self.mark_ui_dirty();
@@ -2992,14 +3158,10 @@ impl App {
                     self.upload_mbps = 0.0;
                 }
                 self.receivers = count;
-                if let Some(capture) = &self.capture {
-                    capture.active_receivers.store(count, Ordering::Release);
-                    capture.worker.wake();
-                }
                 self.share_changed();
             }
             NetEvent::VideoFrameReceived { peer_id, frame } => {
-                if self.minimized || self.peer(&peer_id).is_none_or(|p| p.video_paused_by_me) {
+                if self.video_suspended() || self.peer(&peer_id).is_none_or(|p| p.video_paused_by_me) {
                     return;
                 }
                 let Some(feed) = self.feeds.get_mut(&peer_id) else {
@@ -3020,7 +3182,7 @@ impl App {
             }
             NetEvent::AudioPacketReceived { peer_id, packet } => {
                 if self.peer(&peer_id).is_some_and(|p| p.audio_live
-                    && !effective_muted(p, self.master_muted, self.active_focus_audio_peer()))
+                    && !effective_muted(p, self.master_muted))
                 {
                     if self.mixer.is_none() {
                         match SquadAudioMixer::start() {
@@ -3098,12 +3260,12 @@ impl App {
     }
 
     fn poll_video(&mut self, now: Instant) -> bool {
+        if self.video_suspended() || self.graphics_retry_at.is_some() {
+            return false;
+        }
         let RoomState::Active(room) = &mut self.room else {
             return false;
         };
-        if self.minimized || self.graphics_retry_at.is_some() {
-            return false;
-        }
         let mut changed = false;
         for peer in &mut room.peers {
             if !eligible_remote(peer) {
@@ -3164,6 +3326,8 @@ impl App {
             feed.last_kf_request = None;
         }
         // Drop the old DirectComposition target before binding the same HWND again.
+        self.video_dirty = false;
+        self.last_present = None;
         desktop.renderer = None;
         let size = desktop.video_window.inner_size();
         match D3dRenderer::new(desktop.video_hwnd, size.width, size.height) {
@@ -3244,6 +3408,8 @@ impl App {
             }
         }
         let rendered = renderer.render_video_tiles(&tiles, scale, self.config.video_fit)?;
+        self.last_present = Some(Instant::now());
+        self.video_dirty = false;
         for (i, id) in ids.into_iter().enumerate() {
             if let Some(feed) = id.and_then(|id| self.feeds.get_mut(&id)) {
                 let ready = rendered.contains(&i);
@@ -3285,6 +3451,9 @@ impl App {
             if let Some(d) = &self.desktop {
                 self.minimize(d.video_window.is_minimized().unwrap_or(false));
             }
+            if in_room {
+                self.poll_occlusion(now);
+            }
             if self.graphics_retry_at.is_some_and(|deadline| now >= deadline) {
                 self.recover_graphics();
             }
@@ -3306,23 +3475,35 @@ impl App {
             }
         }
 
+        // Check on frame wakes, independently of the watchdog tick and local
+        // video suspension. A wake from a retired worker cannot arm a new share.
+        if self.waiting_for_restore
+            && self.capture.as_ref().is_some_and(|c| c.first_frame.load(Ordering::Acquire))
+        {
+            self.waiting_for_restore = false;
+            self.share_changed();
+        }
         self.sync_video_subscriptions(now);
         self.flush_controls();
-        let video_changed = self.poll_video(now);
+        if self.poll_video(now) {
+            self.video_dirty = true;
+        }
         let in_room = matches!(self.room, RoomState::Active(_));
         self.push_ui_state();
         if self.ui_ready
             && in_room
-            && !self.minimized
+            && !self.video_suspended()
             && now.duration_since(self.last_telemetry_push) >= TELEMETRY_PUSH
         {
             self.push_telemetry();
             self.last_telemetry_push = now;
         }
-        if video_changed {
-            self.redraw_video();
-        }
         let mut wake = self.next_tick;
+        if self.video_dirty {
+            if let Some(deadline) = self.schedule_present(now, false) {
+                wake = wake.min(deadline);
+            }
+        }
         if let Some(deadline) = self.feeds.values().filter_map(|f| f.hide_pause_at).min() {
             wake = wake.min(deadline);
         }
@@ -3338,12 +3519,12 @@ impl App {
     }
 }
 
-fn effective_muted(peer: &RemotePeer, master_muted: bool, focus: Option<&PeerId>) -> bool {
-    master_muted || peer.audio_muted_by_me || focus.is_some_and(|id| id != &peer.id)
+fn effective_muted(peer: &RemotePeer, master_muted: bool) -> bool {
+    master_muted || peer.audio_muted_by_me
 }
 
-fn apply_gain(mixer: &SquadAudioMixer, peer: &RemotePeer, master_muted: bool, focus: Option<&PeerId>) {
-    mixer.set_peer_gain(&peer.id, effective_muted(peer, master_muted, focus), peer.audio_volume);
+fn apply_gain(mixer: &SquadAudioMixer, peer: &RemotePeer, master_muted: bool) {
+    mixer.set_peer_gain(&peer.id, effective_muted(peer, master_muted), peer.audio_volume);
 }
 
 impl ApplicationHandler<AppWake> for App {
@@ -3406,6 +3587,7 @@ impl ApplicationHandler<AppWake> for App {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let suspended = self.video_suspended();
         let Some(d) = &mut self.desktop else { return };
         let video = id == d.video_window.id();
         if !video && id != d.ui_window.id() {
@@ -3465,10 +3647,16 @@ impl ApplicationHandler<AppWake> for App {
                 }
                 self.minimize(minimized);
             }
-            (true, WindowEvent::Focused(true)) if d.shown && !self.minimized => {
-                d.ui_window.focus_window();
+            (_, WindowEvent::Focused(true)) if d.shown && !self.minimized => {
+                if video {
+                    d.ui_window.focus_window();
+                }
+                // Alt+Tab back to either owned window needn't wait for the next poll.
+                if self.clear_occlusion() {
+                    self.sync_suspension();
+                }
             }
-            (true, WindowEvent::RedrawRequested) if !self.minimized => {
+            (true, WindowEvent::RedrawRequested) if !suspended => {
                 if let Err(err) = self.draw_video() {
                     self.graphics_error(events, err);
                 }
@@ -3553,7 +3741,7 @@ mod tests {
     fn capture_modes_follow_preview_demand_and_viewers() {
         use CaptureMode::*;
         for preset in StreamPreset::ALL {
-            let mode = |count, preview| CaptureMode::select(count, preview, preset);
+            let mode = |count, preview| CaptureMode::select(count, preview, false, preset);
             assert_eq!(mode(0, false), Idle);
             assert_eq!(mode(0, true), PreviewOnly(30));
             assert_eq!(mode(1, true), EncodeAndPreview(preset.fps()));
@@ -3561,6 +3749,44 @@ mod tests {
             assert_eq!(mode(0, true), PreviewOnly(30));
             assert_eq!(mode(0, false), Idle);
         }
+    }
+
+    #[test]
+    fn waiting_for_restore_polls_without_encoding_or_loopback() {
+        let preset = StreamPreset::P1080Fps60;
+        for viewers in [0, 1, 3] {
+            for preview in [false, true] {
+                let waiting = CaptureMode::select(viewers, preview, true, preset);
+                assert_eq!(waiting, CaptureMode::AwaitRestore);
+                assert_eq!(waiting.encoder_receivers(viewers), 0);
+                assert!(!waiting.needs_audio(1, false));
+
+                let restored = CaptureMode::select(viewers, preview, false, preset);
+                assert_eq!(restored.encoder_receivers(viewers), viewers);
+                assert_eq!(restored == CaptureMode::Idle, viewers == 0 && !preview);
+                // Audio-only listeners are independent of video and local preview.
+                assert!(restored.needs_audio(1, false));
+                assert!(!restored.needs_audio(0, false));
+                assert!(!restored.needs_audio(1, true));
+            }
+        }
+    }
+
+    #[test]
+    fn minimized_source_retracts_both_streams_until_the_first_frame() {
+        let flags = |video, audio, waiting| {
+            let preset = StreamPreset::P1080Fps60;
+            let NetCommand::UpdateLocalStreamMeta { video_live, audio_live, .. } =
+                stream_metadata(preset, video, audio, waiting)
+            else { panic!("expected stream metadata") };
+            (video_live, audio_live)
+        };
+        assert_eq!(flags(true, true, false), (true, true));
+        assert_eq!(flags(true, true, true), (false, false));
+        assert_eq!(flags(true, false, true), (false, false));
+        assert_eq!(flags(true, false, false), (true, false));
+        // Graphics recovery alone does not interrupt audio.
+        assert_eq!(flags(false, true, false), (false, true));
     }
 
     #[test]
@@ -3627,7 +3853,7 @@ mod tests {
     #[test]
     fn live_monitor_suppresses_thumbnail_jobs_even_if_missing_from_refresh() {
         let monitor = CaptureTarget {
-            hwnd: 42, pid: 0, is_monitor: true, is_game_priority: false,
+            hwnd: 42, pid: 0, is_monitor: true, is_minimized: false, is_game_priority: false,
             title: "Monitor".into(), exe_name: String::new(),
         };
         let window = CaptureTarget { pid: 7, is_monitor: false, ..monitor.clone() };
@@ -3643,6 +3869,7 @@ mod tests {
             hwnd,
             pid: 1,
             is_monitor: false,
+            is_minimized: false,
             title: String::new(),
             exe_name: exe_name.into(),
             is_game_priority,
@@ -3684,6 +3911,62 @@ mod tests {
     }
 
     #[test]
+    fn presentation_coalesces_frames_but_not_structural_changes() {
+        let first = Instant::now();
+        let due = first + MIN_PRESENT_INTERVAL;
+        assert_eq!(present_deadline(first, None, false), None);
+        for elapsed in [0, 3, 12, 16] {
+            let now = first + Duration::from_millis(elapsed);
+            assert_eq!(present_deadline(now, Some(first), false), Some(due));
+            assert_eq!(present_deadline(now, Some(first), true), None);
+        }
+        assert_eq!(present_deadline(due, Some(first), false), None);
+        assert_eq!(present_deadline(due, Some(due), false), Some(due + MIN_PRESENT_INTERVAL));
+    }
+
+    #[test]
+    fn occlusion_needs_continuous_coverage_and_resumes_without_grace() {
+        let mut tracker = OcclusionTracker::default();
+        let start = Instant::now();
+        let almost = start + Duration::from_millis(1999);
+        assert!(!tracker.update(start, true, false));
+        assert!(!tracker.update(almost, true, false));
+        assert!(!tracker.update(almost, false, false));
+        let restart = start + HIDE_PAUSE_GRACE;
+        assert!(!tracker.update(restart, true, false));
+        let confirmed = restart + HIDE_PAUSE_GRACE;
+        assert!(tracker.update(confirmed, true, false));
+        assert!(!tracker.update(confirmed, false, false));
+        assert!(!tracker.update(confirmed, true, false));
+        let later = confirmed + HIDE_PAUSE_GRACE;
+        assert!(tracker.update(later, true, false));
+        assert!(!tracker.update(later, true, true));
+        assert!(!tracker.update(later, true, false));
+    }
+
+    #[test]
+    fn explicit_clip_regions_never_suspend_video() {
+        use windows::Win32::Graphics::Gdi::{COMPLEXREGION, NULLREGION, SIMPLEREGION};
+
+        assert!(!has_explicit_region(GDI_REGION_TYPE(0)));
+        for kind in [NULLREGION, SIMPLEREGION, COMPLEXREGION] {
+            assert!(has_explicit_region(kind));
+        }
+    }
+
+    #[test]
+    fn partial_coverage_never_suspends_video() {
+        let display = RECT { left: -1920, top: 0, right: 0, bottom: 1000 };
+        let video = RECT { left: -1600, top: 40, right: -100, bottom: 900 };
+        assert!(fullscreen_coverage(display, video, display));
+        assert!(fullscreen_coverage(RECT { bottom: 980, ..display }, video, display));
+        assert!(!fullscreen_coverage(RECT { bottom: 979, ..display }, video, display));
+        assert!(!fullscreen_coverage(RECT { left: -1919, ..display }, display, display));
+        assert!(!fullscreen_coverage(video, video, display));
+        assert!(!fullscreen_coverage(RECT { top: 41, bottom: 1041, ..display }, video, display));
+    }
+
+    #[test]
     fn audio_subscription_tracks_effective_mute_across_video_resets() {
         let mut feed = Feed::new(None);
         assert_eq!(feed.update_audio_subscription(false), None);
@@ -3720,7 +4003,9 @@ mod tests {
         assert!(!feed.request_due(end));
         assert_eq!(feed.update_subscription(end, false, true, false), None);
         assert_eq!(feed.update_subscription(end, false, true, true), Some(false));
-        assert!(feed.request_due(end));
+        assert!(!feed.request_due(end));
+        assert!(!feed.request_due(end + Duration::from_millis(749)));
+        assert!(feed.request_due(end + KEYFRAME_RETRY));
         assert_eq!(feed.update_subscription(end, false, true, true), None);
     }
 
@@ -3776,28 +4061,17 @@ mod tests {
     }
 
     #[test]
-    fn audio_focus_tracks_spotlight_solo_and_pip_without_changing_preferences() {
+    fn individual_mix_is_independent_of_focus_and_master_mute() {
         let mut room = viewing_room();
-        let a = PeerId("a".into());
-        let b = PeerId("b".into());
         room.peers[0].audio_muted_by_me = true;
         room.peers[1].set_audio_volume(0.75);
-        assert_eq!(primary_remote(&room, false, None, None), None);
-        assert_eq!(primary_remote(&room, false, None, Some("b")), Some(&b));
-        room.toggle_focus(a.clone());
-        let focus = primary_remote(&room, false, None, None);
-        assert_eq!(focus, Some(&a));
-        assert!(effective_muted(&room.peers[0], false, focus));
-        assert!(effective_muted(&room.peers[1], false, focus));
-        assert_eq!(primary_remote(&room, true, Some(&b), None), Some(&b));
-        room.toggle_focus(PeerId("__self__".into()));
-        assert_eq!(primary_remote(&room, false, None, Some("a")), None);
-        room.layout = LayoutMode::AutoGrid;
-        let focus = primary_remote(&room, false, None, None);
-        assert!(effective_muted(&room.peers[0], false, focus));
-        assert!(!effective_muted(&room.peers[1], false, focus));
-        assert!(effective_muted(&room.peers[1], true, focus));
-        assert_eq!(room.peers[1].audio_volume, 0.75);
+        for screen in ["a", "b", "__self__"] {
+            room.toggle_focus(PeerId(screen.into()));
+            assert!(effective_muted(&room.peers[0], false));
+            assert!(effective_muted(&room.peers[1], true));
+            assert!(!effective_muted(&room.peers[1], false));
+            assert_eq!(room.peers[1].audio_volume, 0.75);
+        }
     }
 
     #[test]
@@ -3819,7 +4093,9 @@ mod tests {
         room.peers[0].video_paused_by_me = false;
         room.toggle_focus(PeerId("__self__".into()));
         for id in [&a, &b] {
+            // The self placeholder also occupies the entire stage when preview is off.
             assert!(!visible_in_room(&room, id, false, None, false, true));
+            assert!(visible_in_room(&room, id, false, None, false, false));
         }
         assert!(visible_in_room(&room, &a, true, None, false, true));
         room.peers[0].video_live = false;
@@ -3943,15 +4219,7 @@ mod tests {
                 WebAction::SetViewPrefs {
                     view_layout: None, split_direction: None, video_fit: Some(VideoFit::Cover),
                     include_self_in_grid: None, split_ratio: None, spotlight_ratio: None,
-                    minimal_hud: Some(true), dock_auto_hide: Some(false), focus_audio: None,
-                },
-            ),
-            (
-                r#"{"type":"setViewPrefs","focusAudio":true}"#,
-                WebAction::SetViewPrefs {
-                    view_layout: None, split_direction: None, video_fit: None,
-                    include_self_in_grid: None, split_ratio: None, spotlight_ratio: None,
-                    minimal_hud: None, dock_auto_hide: None, focus_audio: Some(true),
+                    minimal_hud: Some(true), dock_auto_hide: Some(false),
                 },
             ),
             (r#"{"type":"copyTileSnapshot","peerId":"p"}"#, WebAction::CopyTileSnapshot { peer_id: "p".into() }),
@@ -4070,7 +4338,6 @@ mod tests {
             master_muted: true,
             active_receivers: 2,
             dock_auto_hide: true,
-            focus_audio: true,
             share_hotkey_vk: 120,
             pip_hotkey_vk: 0,
             selected_is_monitor: false,
@@ -4093,7 +4360,8 @@ mod tests {
                 last_used: "now".into(),
             }],
             windows: vec![UiWindow {
-                id: 42, pid: 456, title: "game".into(), exe: "x.exe".into(), game: true, is_monitor: false,
+                id: 42, pid: 456, title: "game".into(), exe: "x.exe".into(),
+                game: true, is_monitor: false, is_minimized: true,
             }],
             peers: vec![UiPeer {
                 telemetry: telemetry(), name: "a".into(), volume: 80,
@@ -4101,7 +4369,7 @@ mod tests {
             }],
         };
         let expected_window = json!({
-            "id":42, "pid":456, "title":"game", "exe":"x.exe", "game":true, "isMonitor":false
+            "id":42, "pid":456, "title":"game", "exe":"x.exe", "game":true, "isMonitor":false, "isMinimized":true
         });
         let expected_peer = json!({
             "id":"p1","rtt":28,"fps":30,"res":"720p","ready":true,"name":"a",
@@ -4122,7 +4390,6 @@ mod tests {
             "windows":[expected_window],
             "peers":[expected_peer]
         });
-        expected["focusAudio"] = json!(true);
         expected["shareHotkeyVk"] = json!(120);
         expected["pipHotkeyVk"] = json!(0);
         assert_eq!(to_value(patch).unwrap(), expected);

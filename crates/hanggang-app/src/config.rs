@@ -44,8 +44,6 @@ pub struct Config {
     pub pip_x: Option<i32>,
     #[serde(default)]
     pub pip_y: Option<i32>,
-    #[serde(default)]
-    pub focus_audio: bool,
     #[serde(default = "default_share_vk")]
     pub share_hotkey_vk: u16,
     #[serde(default = "default_pip_vk")]
@@ -79,7 +77,6 @@ impl Default for Config {
             pip_opacity: 95,
             pip_x: None,
             pip_y: None,
-            focus_audio: false,
             share_hotkey_vk: default_share_vk(),
             pip_hotkey_vk: default_pip_vk(),
             view_layout: "auto".into(),
@@ -287,11 +284,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_focus_audio_is_ignored_and_not_saved() {
+        for enabled in [true, false] {
+            let legacy = serde_json::json!({ "nickname": "player", "focus_audio": enabled });
+            let cfg: Config = serde_json::from_value(legacy).unwrap();
+            assert_eq!(cfg.nickname, "player");
+            let saved = serde_json::to_value(cfg).unwrap();
+            assert!(saved.get("focus_audio").is_none());
+        }
+    }
+
+    #[test]
     fn missing_view_fields_and_ratio_limits() {
         let mut cfg: Config = serde_json::from_str(r#"{"split_ratio":0,"spotlight_ratio":1}"#).unwrap();
         cfg.normalize_view();
         assert!(cfg.dock_auto_hide);
-        assert!(!cfg.focus_audio);
         assert_eq!((cfg.pip_x, cfg.pip_y), (None, None));
         assert_eq!((cfg.share_hotkey_vk, cfg.pip_hotkey_vk), (0x78, 0x79));
         cfg.set_hotkeys(0, 0x78);

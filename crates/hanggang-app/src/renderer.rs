@@ -537,7 +537,7 @@ impl D3dRenderer {
                 rendered.push(index);
             }
             ctx.PSSetShaderResources(0, Some(&[None, None]));
-            if let Err(error) = self.chain.Present(1, DXGI_PRESENT(0)).ok() {
+            if let Err(error) = self.chain.Present(0, DXGI_PRESENT(0)).ok() {
                 let removed = self.device.GetDeviceRemovedReason();
                 let valid = self.dcomp.CheckDeviceState();
                 if removed.is_err() || !valid.is_ok_and(|state| state.as_bool()) {

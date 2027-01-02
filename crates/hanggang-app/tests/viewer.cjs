@@ -17,7 +17,19 @@ function mount(native) {
   const context = new Proxy({}, { get: () => () => ({ addColorStop() {} }) });
   window.HTMLCanvasElement.prototype.getContext = () => context;
   let bounds;
-  window.HTMLElement.prototype.getBoundingClientRect = () => bounds;
+  window.document.hasFocus = () => true;
+  const observed = new Set();
+  window.ResizeObserver = class {
+    observe(element) { observed.add(element); }
+    unobserve(element) { observed.delete(element); }
+  };
+  window.HTMLElement.prototype.getBoundingClientRect = function () {
+    if (this.classList.contains("split-gutter")) {
+      return this.parentElement.classList.contains("vertical")
+        ? { ...bounds, height: 8 } : { ...bounds, width: 8 };
+    }
+    return bounds;
+  };
   function resize(width, height) {
     bounds = { left: 0, top: 0, width, height };
     window.dispatchEvent(new window.Event("resize"));
@@ -32,13 +44,13 @@ function mount(native) {
   const mouse = (selector, type, opts = {}) => {
     const EventType = type === "wheel" ? window.WheelEvent
       : type.startsWith("pointer") ? window.PointerEvent : window.MouseEvent;
-    $(selector).dispatchEvent(new EventType(type, { bubbles: true, ...opts }));
+    return $(selector).dispatchEvent(new EventType(type, { bubbles: true, cancelable: true, ...opts }));
   };
   const close = () => {
     window.close();
     assert.deepEqual(errors, []);
   };
-  return { window, messages, $, all, key, mouse, ids, layout, resize, close };
+  return { window, messages, $, all, key, mouse, ids, layout, resize, observed, close };
 }
 
 function demo() {
@@ -261,7 +273,7 @@ function controlsAndTelemetry() {
 
   const monitor = { id: 42, title: "모니터 1 · 주 화면 (2560×1440)", isMonitor: true, exe: "전체 모니터" };
   const windows = Array.from({ length: 30 }, (_, i) => ({ id: i + 42, title: "Game " + i }));
-  Object.assign(windows[0], { pid: 777, exe: "EscapeFromTarkov.exe" });
+  Object.assign(windows[0], { pid: 777, exe: "EscapeFromTarkov.exe", game: true, isMinimized: true });
   Object.assign(windows[1], { pid: 777, exe: "EscapeFromTarkov.exe" });
   Object.assign(windows[2], { pid: 888, title: "<untrusted>" });
   update({ windows: [monitor, ...windows], gameAudio: false });
@@ -270,8 +282,12 @@ function controlsAndTelemetry() {
   assert.ok($(".audio-source").hidden);
   assert.equal($(".source-title").textContent, monitor.title);
   assert.equal($(".source-tag").textContent, "모니터");
+  assert.equal(all(".source-tag")[1].textContent, "최소화됨");
+  assert.equal(all(".source-tag")[1].hidden, false);
+  assert.equal(all(".source-tag")[2].hidden, true);
   assert.match($(".monitor-warning").textContent, /바탕화면 노출 주의/);
-  updateThumbs({ m42: "data:image/png;base64,AA==" });
+  // Even a cached thumbnail from before Alt+Tab must give way to the fallback.
+  updateThumbs({ m42: "data:image/png;base64,AA==", 42: "data:image/png;base64,AQ==" });
   assert.equal($(".win-thumb").hidden, false);
   assert.equal(all(".win-thumb")[1].hidden, true);
   $(".source-card").click();
@@ -288,7 +304,7 @@ function controlsAndTelemetry() {
   assert.ok($(".audio-source svg"));
   assert.deepEqual([...select.options].map(option => option.value), ["0", "777", "888"]);
   assert.equal(select.options[0].textContent, "게임 소리 없음");
-  assert.match(select.options[1].textContent, /EscapeFromTarkov\.exe/);
+  assert.match(select.options[1].textContent, /EscapeFromTarkov\.exe.*최소화됨/);
   assert.equal(select.options[2].textContent, "<untrusted>");
   const choose = pid => {
     select.value = String(pid);
@@ -301,7 +317,7 @@ function controlsAndTelemetry() {
   assert.equal(select.value, "777");
   assert.equal($("#dockAudio span").textContent, "EscapeFromTarkov.exe");
   assert.ok($("#dockAudio").classList.contains("mint"));
-  // Refreshing the picker can omit every window of a minimized game.
+  // An incomplete refresh must preserve the selected audio process.
   const beforeRefresh = messages.length;
   update({ windows: [monitor, ...windows.slice(2)] });
   assert.equal($("#dockAudio span").textContent, "EscapeFromTarkov.exe");
@@ -326,6 +342,10 @@ function controlsAndTelemetry() {
   assert.deepEqual(messages.at(-1), { type: "refreshWindows" });
   // A stale worker patch from a private session must never be cached.
   assert.ok(hiddenThumbs());
+  windows[0] = { ...windows[0], isMinimized: false };
+  update({ windows: [monitor, ...windows] });
+  assert.equal(all(".source-tag")[1].textContent, "게임");
+  assert.doesNotMatch(select.options[1].textContent, /최소화됨/);
   updateThumbs({ m42: "data:image/png;base64,AA==", 42: "data:image/png;base64,AQ==" });
   assert.equal(all(".win-thumb:not([hidden])").length, 2);
   update({ live: true });
@@ -337,6 +357,11 @@ function controlsAndTelemetry() {
   assert.equal(messages.filter(m => m.type === "toggleAudio").length, 0);
   assert.equal($("#dockAudio").disabled, false);
   assert.equal($(".source-name").textContent, "Game 0");
+  const waiting = "최소화된 창입니다 · 게임으로 돌아가면 공유가 시작됩니다";
+  update({ notice: waiting });
+  assert.equal($("#noticeBanner.show #noticeText").textContent, waiting);
+  update({ notice: "" });
+  assert.equal($("#noticeBanner.show"), null);
   $("#dockAudio").click();
   assert.deepEqual(messages.at(-1), { type: "toggleAudio" });
   $("#dockSource").click();
@@ -436,6 +461,19 @@ async function spectatorControls() {
   update({ mode: "room", peers, live: true });
   await tick();
   assert.deepEqual(view(), [1, 0.5, 0.5]);
+  window.document.hasFocus = () => false;
+  key("Alt");
+  mouse(a, "pointermove", { ...center, altKey: true });
+  assert.ok(wheel(), "unfocused wheel must not be cancelled");
+  await tick();
+  assert.deepEqual(view(), [1, 0.5, 0.5]);
+  window.document.hasFocus = () => true;
+  mouse(a, "pointermove", { ...center, altKey: true });
+  assert.ok(wheel(), "Alt held in the game must not arm zoom");
+  mouse("#peerSwitcher", "wheel", { deltaY: 1, altKey: true });
+  await tick();
+  assert.deepEqual(ids(), ["a", "b", "c"]);
+  assert.deepEqual(view(), [1, 0.5, 0.5]);
   mouse(a, "pointermove", center);
   key("Alt"); await tick();
   assert.deepEqual(view(), [2.5, 0.5, 0.5]);
@@ -447,14 +485,21 @@ async function spectatorControls() {
   assert.deepEqual(view(), [2.5, 0.25, 0.2]);
   releaseAlt(); await tick();
   assert.equal(view()[0], 1);
-  // Both key events can go to another window. Pointer modifiers must suffice.
-  mouse(a, "pointermove", { ...center, altKey: true }); await tick();
-  assert.deepEqual(view(), [2.5, 0.5, 0.5]);
-  mouse(a, "pointermove", { ...center, altKey: false }); await tick();
-  assert.deepEqual(view(), [1, 0.5, 0.5]);
-  key("Alt"); await tick();
-  window.dispatchEvent(new window.Event("blur")); await tick();
+  for (const event of ["blur", "visibilitychange"]) {
+    key("Alt");
+    (event === "blur" ? window : window.document).dispatchEvent(new window.Event(event));
+    mouse(a, "pointermove", { ...center, altKey: true });
+    assert.ok(wheel());
+    await tick();
+    assert.deepEqual(view(), [1, 0.5, 0.5]);
+  }
+  let visibility = "hidden";
+  Object.defineProperty(window.document, "visibilityState", { get: () => visibility });
+  key("Alt"); mouse(a, "pointermove", { ...center, altKey: true });
+  assert.ok(wheel());
+  await tick();
   assert.equal(view()[0], 1);
+  visibility = "visible";
   const input = window.document.createElement("input");
   window.document.body.append(input);
   input.focus(); mouse(a, "pointermove", center); key("Alt"); wheel(); await tick();
@@ -464,12 +509,13 @@ async function spectatorControls() {
   key("Alt"); wheel(); releaseAlt(); await tick();
   assert.deepEqual(view(), [1.25, 0.5, 0.5]);
   assert.match($(a + " .zoom-reset").textContent, /1\.25× · 초기화/);
+  key("Alt");
   for (let i = 0; i < 15; i++) wheel();
   await tick();
   assert.equal(view()[0], 4);
   wheel(1); await tick();
   assert.equal(view()[0], 3.75);
-  key("Alt"); mouse(a, "pointermove", { altKey: true, clientX: 10 }); await tick();
+  mouse(a, "pointermove", { altKey: true, clientX: 10 }); await tick();
   assert.deepEqual(view(), [3.75, 0.5, 0.5]);
   releaseAlt();
   mouse(a, "pointerdown", center);
@@ -478,23 +524,36 @@ async function spectatorControls() {
   assert.ok(view()[1] < 0.5 && view()[2] > 0.5);
   assert.deepEqual(ids(), ["a", "b", "c"]);
   key("r"); await tick(); assert.deepEqual(view(), [1, 0.5, 0.5]);
-  wheel(); $(".zoom-reset").click(); await tick();
+  key("Alt"); wheel(); releaseAlt(); $(".zoom-reset").click(); await tick();
   assert.equal($(".zoom-reset"), null);
-  wheel(); mouse(a, "dblclick"); await tick();
+  key("Alt"); wheel(); releaseAlt(); mouse(a, "dblclick"); await tick();
   assert.equal(view()[0], 1);
 
+  // Changing the displayed feeds must leave every audio control alone.
+  const checkMix = () => {
+    assert.equal($("[data-mx-vol=a]").value, "72");
+    assert.equal($("[data-mx-vol=b]").value, "49");
+    assert.ok($("[data-mx-mute=b]").classList.contains("muted"));
+    assert.ok(!$("[data-mx-mute=a]").classList.contains("muted"));
+  };
   $("#dockMixer").click();
-  $("#mixerFocusAudio").click();
-  assert.deepEqual(messages.at(-1), { type: "setViewPrefs", focusAudio: true });
-  assert.equal($("#mixerFocusAudio").getAttribute("aria-checked"), "true");
-  $("#dockCloseMixer").click(); $("#dockView").click();
-  const focus = $('[data-pref="focusAudio"]');
-  assert.equal(focus.getAttribute("aria-checked"), "true");
-  focus.click();
-  assert.deepEqual(messages.at(-1), { type: "setViewPrefs", focusAudio: false });
-  assert.equal($("#mixerFocusAudio").getAttribute("aria-checked"), "false");
+  const volume = $("[data-mx-vol=b]");
+  volume.value = "49";
+  volume.dispatchEvent(new window.Event("input"));
+  checkMix();
+  const beforeViews = messages.length;
+  key("1"); checkMix();
+  update({ viewLayout: "spotlight", focusedPeerId: "c" }); checkMix();
+  update({ masterMuted: true }); checkMix();
+  update({ pipMode: true }); $('[data-pip-peer="a"]').click();
+  update({ pipMode: false, focusedPeerId: null, viewLayout: "auto", masterMuted: false });
+  $("#dockMixer").click(); checkMix();
+  assert.equal($("#muteAll").getAttribute("aria-pressed"), "false");
+  $("#dockCloseMixer").click();
   assert.ok($(b).classList.contains("muted"));
-  assert.equal(messages.some(m => m.type === "mute"), false);
+  assert.equal($("[data-vol=b]").value, "49");
+  assert.ok(!messages.slice(beforeViews).some(m => ["gain", "mute", "toggleMasterMute"].includes(m.type)));
+  $("#dockView").click();
 
   const bind = (action, k, opts) => {
     $('[data-hotkey="' + action + 'HotkeyVk"]').click();
@@ -593,6 +652,113 @@ async function spectatorControls() {
   close();
 }
 
+async function stageGeometry() {
+  const { window, $, all, layout, messages, mouse, observed, close } = mount(true);
+  const { update } = window.__hgv;
+  const peers = ["a", "b", "c"].map(id => ({ id, name: id, videoLive: true, ready: true, volume: 55 }));
+  const tick = () => new Promise(resolve => window.requestAnimationFrame(resolve));
+  const reports = () => messages.filter(m => m.type === "tileRects");
+  const style = selector => window.getComputedStyle($(selector));
+  const preview = $("#selfPreview");
+  const singleSelf = () => {
+    const self = reports().at(-1).rects.filter(r => r.peerId === "__self__");
+    assert.equal(self.length, 1);
+    return self[0];
+  };
+  window.innerWidth = 680;
+  window.innerHeight = 520;
+  update({ mode: "room", live: true, peers, squadName: "타르코프 고정팟",
+    viewLayout: "spotlight", spotlightRatio: 0.82, dockAutoHide: false });
+  assert.equal($(".tb-squad-name").title, "타르코프 고정팟");
+  const grid = $(".tile-grid");
+  assert.ok(observed.has(grid));
+  assert.equal(style(".titlebar").display, "grid");
+  assert.equal(style(".workspace").containerType, "size");
+  assert.equal(style(".tile").containerType, "inline-size");
+  $("#dockView").click();
+  const picker = style(".view-picker");
+  assert.match(picker.maxHeight, /100cqh.*--dock-bottom.*--dock-height/);
+  assert.equal(picker.overflowY, "auto");
+  assert.equal(picker.gridAutoRows, "max-content");
+  $("#dockView").click();
+  const rows = () => Number(grid.style.getPropertyValue("--rows"));
+  const main = $(".tile");
+  // jsdom doesn't lay out grids. Supply distinct measured boxes for IPC, and
+  // check the actual CSS placement and DOM ownership separately.
+  const height = () => $("#dockBar").classList.contains("mixer-open") ? 376 : 386;
+  main.getBoundingClientRect = () => ({ left: 10, top: 54, width: 535, height: height() });
+  preview.getBoundingClientRect = () => preview.parentElement === grid
+    ? { left: 553, top: 54 + height() - (height() + 8) / rows() + 8,
+        width: 117, height: (height() + 8) / rows() - 8 }
+    : { left: 532, top: 54 + height() - 74, width: 132, height: 74 };
+  for (const count of [3, 1, 2, 3]) {
+    update({ peers: peers.slice(0, count) });
+    layout("spotlight");
+    assert.equal(rows(), count);
+    assert.equal(all(".tile-grid .tile").length, count);
+    assert.equal($(".tile-grid > #selfPreview"), preview);
+    assert.equal(style(".tile:first-child").gridArea, "1 / 1 / -1 / 2");
+    assert.equal(style("#selfPreview").gridArea, "-2 / 3 / -1 / 4");
+    assert.equal(style("#selfPreview").width, "100%");
+    await tick();
+    const self = singleSelf();
+    const first = reports().at(-1).rects[0];
+    assert.equal(first.x + first.width + 8, self.x);
+    assert.equal(self.x + self.width, 670);
+    assert.equal(self.y + self.height, first.y + first.height);
+  }
+  const beforeMixer = reports().length;
+  for (const [index, id] of ["#dockMixer", "#dockCloseMixer"].entries()) {
+    $(id).click();
+    await tick();
+    assert.equal($("#dockBar").hidden, false);
+    assert.equal($("#muteAll").hidden, index === 1);
+    assert.equal(reports().length, beforeMixer + index + 1);
+    const self = singleSelf();
+    assert.equal(self.y + self.height, index === 0 ? 430 : 440);
+  }
+  update({ viewLayout: "auto" }); await tick();
+  assert.equal($("#workspace > #selfPreview"), preview);
+  assert.equal(singleSelf().width, 132);
+  update({ viewLayout: "quad", includeSelfInGrid: true }); await tick();
+  layout("quad");
+  assert.ok(preview.hidden);
+  singleSelf();
+  const pill = style(".self-stage .peer-pill");
+  assert.equal(pill.bottom, "10px");
+  assert.equal(pill.left, "10px");
+  assert.equal(pill.bottom, style(".tile:first-child .peer-pill").bottom);
+  update({ focusedPeerId: "__self__" });
+  layout("single");
+  assert.equal(style(".self-stage .peer-pill").top, "10px");
+  assert.equal(style(".self-stage .peer-pill").bottom, "auto");
+  update({ focusedPeerId: null, viewLayout: "spotlight", includeSelfInGrid: false });
+  update({ selfPreview: false, peers: peers.slice(0, 1) }); await tick();
+  layout("single");
+  assert.ok(!reports().at(-1).rects.some(r => r.peerId === "__self__"));
+  update({ selfPreview: true });
+  update({ mode: "lobby", live: false, peers: [] });
+  assert.equal($("#workspace > #selfPreview"), preview);
+  assert.ok(!observed.has(grid));
+  update({ mode: "room", live: true, peers: peers.slice(0, 1) }); await tick();
+  assert.ok(observed.has($(".tile-grid")));
+  assert.equal($(".tile-grid > #selfPreview"), preview);
+  singleSelf();
+
+  // Use a non-default measured divider to catch hardcoded drag offsets.
+  update({ live: false, peers: peers.slice(0, 2), viewLayout: "auto" });
+  for (const direction of ["horizontal", "vertical"]) {
+    update({ splitDirection: direction });
+    const gutter = $(".split-gutter");
+    gutter.getBoundingClientRect = () => ({ width: 14, height: 12 });
+    mouse(".split-gutter", "pointerdown");
+    mouse(".split-gutter", "pointermove", { clientX: 7 + 986 * 0.6, clientY: 6 + 588 * 0.6 });
+    mouse(".split-gutter", "pointerup");
+    assert.equal(messages.at(-1).splitRatio, 0.6);
+  }
+  close();
+}
+
 async function pipDpi() {
   const { window, messages, resize, close } = mount(true);
   window.__hgv.update({ mode: "room", pipMode: true, peers: [{ id: "a", name: "A", videoLive: true }] });
@@ -621,6 +787,7 @@ async function demoZoom() {
   // A 9.6:1 UV span should keep its letterbox, including during wheel and drag.
   for (const [width, height, axis] of [[100, 540, 1], [1920, 100, 0]]) {
     resize(width, height);
+    key("Alt");
     for (let step = 1; step <= 4; step++) {
       mouse(".tile", "wheel", { clientX: 0, clientY: 0, deltaY: -1, altKey: true });
       await tick();
@@ -629,6 +796,7 @@ async function demoZoom() {
       assert.equal(Number([x, y][axis]), 0);
       assert.ok(Number([x, y][1 - axis]) > 0);
     }
+    window.dispatchEvent(new window.KeyboardEvent("keyup", { key: "Alt" }));
     mouse(".tile", "pointerdown");
     mouse(".tile", "pointermove", { clientX: -width, clientY: -height });
     mouse(".tile", "pointerup"); await tick();
@@ -659,4 +827,4 @@ async function demoZoom() {
 demo();
 controlsAndTelemetry();
 timedControls();
-native().then(spectatorControls).then(pipDpi).then(demoZoom).then(() => console.log("Viewer scenarios and native IPC checks passed"));
+native().then(spectatorControls).then(stageGeometry).then(pipDpi).then(demoZoom).then(() => console.log("Viewer scenarios and native IPC checks passed"));

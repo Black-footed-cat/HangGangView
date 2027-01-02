@@ -251,7 +251,7 @@ pub fn scaled_bitrate_kbps(preset: StreamPreset, receivers: usize) -> u32 {
 }
 
 fn configure_encoder_with_bitrate(
-    mft: &IMFTransform, preset: StreamPreset, bitrate_kbps: u32,
+    mft: &IMFTransform, preset: StreamPreset, bitrate_kbps: u32, profile: eAVEncH264VProfile,
 ) -> Result<()> {
     let bitrate = bitrate_kbps * 1000;
     if let Ok(api) = mft.cast::<ICodecAPI>() {
@@ -259,11 +259,12 @@ fn configure_encoder_with_bitrate(
         property(&api, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32);
         property(&api, &CODECAPI_AVEncCommonMeanBitRate, bitrate);
         property(&api, &CODECAPI_AVEncMPVGOPSize, preset.fps() * 2);
+        property(&api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0u32);
     }
     unsafe {
         let output = media_type(preset, MFVideoFormat_H264)?;
         output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-        output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+        output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)?;
         mft.SetOutputType(0, &output, 0)?;
         mft.SetInputType(0, &media_type(preset, MFVideoFormat_NV12)?, 0)?;
     }
@@ -351,15 +352,20 @@ impl Transform {
                 // The Microsoft inbox decoder is a synchronous MFT with optional DXVA.
                 let gpu = !cpu && (hardware || kind == Direction::Decode);
                 let manager = if gpu { dxgi.as_ref() } else { None };
-                match Self::activate(&activation, preset, kind, manager) {
-                    Ok(transform) => return Ok(transform),
-                    Err(error) => {
-                        tracing::debug!(%error, hardware, "skipping MFT");
-                        unsafe { let _ = activation.ShutdownObject(); }
-                        if !hardware && gpu {
-                            if let Ok(transform) = Self::activate(&activation, preset, kind, None) {
-                                return Ok(transform);
-                            }
+                let main = eAVEncH264VProfile_Main;
+                let attempts = if hardware && matches!(kind, Direction::Encode(_)) {
+                    [Some((manager, eAVEncH264VProfile_High)), Some((manager, main))]
+                } else if !hardware && manager.is_some() {
+                    // Retry the inbox decoder without DXVA.
+                    [Some((manager, main)), Some((None, main))]
+                } else {
+                    [Some((manager, main)), None]
+                };
+                for (device_manager, profile) in attempts.into_iter().flatten() {
+                    match Self::activate(&activation, preset, kind, device_manager, profile) {
+                        Ok(transform) => return Ok(transform),
+                        Err(error) => {
+                            tracing::debug!(%error, hardware, ?profile, "MFT negotiation failed");
                             unsafe { let _ = activation.ShutdownObject(); }
                         }
                     }
@@ -370,7 +376,7 @@ impl Transform {
     }
 
     fn activate(activation: &IMFActivate, preset: StreamPreset, kind: Direction,
-                dxgi: Option<&IMFDXGIDeviceManager>) -> Result<Self> {
+                dxgi: Option<&IMFDXGIDeviceManager>, profile: eAVEncH264VProfile) -> Result<Self> {
         unsafe {
             let mft: IMFTransform = activation.ActivateObject()?;
             let mut events = None;
@@ -385,7 +391,7 @@ impl Transform {
                 mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize).is_ok()
             }).cloned();
             match kind {
-                Direction::Encode(kbps) => configure_encoder_with_bitrate(&mft, preset, kbps)?,
+                Direction::Encode(kbps) => configure_encoder_with_bitrate(&mft, preset, kbps, profile)?,
                 Direction::Decode => {
                     if let Ok(api) = mft.cast::<ICodecAPI>() {
                         property(&api, &CODECAPI_AVLowLatencyMode, true);

@@ -47,10 +47,17 @@ pub struct CaptureTarget {
     /// HMONITOR for a whole display, HWND for an application window.
     pub hwnd: isize,
     pub is_monitor: bool,
+    pub is_minimized: bool,
     pub pid: u32,
     pub title: String,
     pub exe_name: String,
     pub is_game_priority: bool,
+}
+
+impl CaptureTarget {
+    pub fn minimized_now(&self) -> bool {
+        !self.is_monitor && unsafe { IsIconic(HWND(self.hwnd as _)).as_bool() }
+    }
 }
 
 fn exe_name(pid: u32) -> Option<String> {
@@ -111,6 +118,7 @@ fn enumerate_monitors() -> Vec<CaptureTarget> {
                 targets.push(CaptureTarget {
                     hwnd: monitor.0 as isize,
                     is_monitor: true,
+                    is_minimized: false,
                     pid: 0,
                     title: format!("모니터 {number}{primary} ({width}×{height})"),
                     exe_name: "전체 모니터".into(),
@@ -129,6 +137,16 @@ fn enumerate_monitors() -> Vec<CaptureTarget> {
     targets
 }
 
+pub fn uncloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd, DWMWA_CLOAKED, std::ptr::from_mut(&mut cloaked).cast(), size_of::<u32>() as u32,
+        )
+    };
+    result.is_ok() && cloaked == 0
+}
+
 pub fn enumerate_windows(exclude_hwnd: isize) -> Vec<CaptureTarget> {
     struct Search {
         exclude: isize,
@@ -138,23 +156,37 @@ pub fn enumerate_windows(exclude_hwnd: isize) -> Vec<CaptureTarget> {
     unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
         // EnumWindows calls back synchronously on this thread.
         let search = &mut *(param.0 as *mut Search);
-        let mut rect = RECT::default();
-        let mut cloaked = 0u32;
         if hwnd.0 as isize == search.exclude
             || !IsWindowVisible(hwnd).as_bool()
-            || IsIconic(hwnd).as_bool()
             || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0
-            || GetClientRect(hwnd, &mut rect).is_err()
-            || rect.right <= 0 || rect.bottom <= 0
+            || !uncloaked(hwnd)
         {
             return BOOL(1);
         }
-        let _ = DwmGetWindowAttribute(
-            hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), size_of::<u32>() as u32,
-        );
+        let is_minimized = IsIconic(hwnd).as_bool();
+        if is_minimized {
+            // Exclusive fullscreen games can have an empty client area after Alt+Tab.
+            let mut placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            // The windows binding maps a null owner to Err.
+            if GetWindow(hwnd, GW_OWNER).is_ok() || GetWindowPlacement(hwnd, &mut placement).is_err() {
+                return BOOL(1);
+            }
+            let normal = placement.rcNormalPosition;
+            if normal.right <= normal.left || normal.bottom <= normal.top {
+                return BOOL(1);
+            }
+        } else {
+            let mut rect = RECT::default();
+            if GetClientRect(hwnd, &mut rect).is_err() || rect.right <= 0 || rect.bottom <= 0 {
+                return BOOL(1);
+            }
+        }
         let mut title = [0u16; 512];
         let len = GetWindowTextW(hwnd, &mut title);
-        if cloaked != 0 || len <= 0 {
+        if len <= 0 {
             return BOOL(1);
         }
         let title = String::from_utf16_lossy(&title[..len as usize]).trim().to_owned();
@@ -171,7 +203,7 @@ pub fn enumerate_windows(exclude_hwnd: isize) -> Vec<CaptureTarget> {
             "helldivers2", "deltaforce", "destiny2", "arena_breakout", "gta5",
         ].iter().any(|name| lower.starts_with(*name));
         search.targets.push(CaptureTarget {
-            hwnd: hwnd.0 as isize, is_monitor: false, pid, title, exe_name, is_game_priority,
+            hwnd: hwnd.0 as isize, is_monitor: false, is_minimized, pid, title, exe_name, is_game_priority,
         });
         BOOL(1)
     }
@@ -229,6 +261,9 @@ pub fn capture_monitor_thumbnail(handle: isize) -> Option<String> {
 
 pub fn capture_window_thumbnail(hwnd_raw: isize) -> Option<String> {
     let hwnd = HWND(hwnd_raw as _);
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return None;
+    }
     let mut rect = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rect).ok()? };
     capture_thumbnail(hwnd, rect)
@@ -325,12 +360,18 @@ pub enum AcquireOutcome {
     Closed,
 }
 
+fn usable_size(size: SizeInt32) -> bool {
+    size.Width >= 32 && size.Height >= 32
+}
+
 pub struct WgcCapturer {
     item: GraphicsCaptureItem,
     closed: Arc<AtomicBool>,
     closed_token: EventRegistrationToken,
-    session: GraphicsCaptureSession,
-    pool: Direct3D11CaptureFramePool,
+    hwnd: HWND,
+    is_monitor: bool,
+    session: Option<GraphicsCaptureSession>,
+    pool: Option<Direct3D11CaptureFramePool>,
     winrt: IDirect3DDevice,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -352,12 +393,13 @@ impl WgcCapturer {
                 interop.CreateForWindow(HWND(handle as _))?
             }
         };
-        let size = item.Size()?;
-        ensure!(size.Width > 0 && size.Height > 0, "공유 대상의 크기를 확인하세요");
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, FORMAT, 2, size)?;
-        let session = pool.CreateCaptureSession(&item)?;
-        let _ = session.SetIsCursorCaptureEnabled(true);
-        let _ = session.SetIsBorderRequired(false);
+        let size = if is_monitor {
+            let size = item.Size()?;
+            ensure!(size.Width > 0 && size.Height > 0, "공유 대상의 크기를 확인하세요");
+            size
+        } else {
+            SizeInt32::default()
+        };
         let closed = Arc::new(AtomicBool::new(false));
         let flag = closed.clone();
         let handler = TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
@@ -365,26 +407,82 @@ impl WgcCapturer {
             Ok(())
         });
         let closed_token = item.Closed(&handler)?;
-        session.StartCapture()?;
         Ok(Self {
-            session, pool, winrt, device: device.clone(), context: context.clone(),
+            hwnd: HWND(handle as _), is_monitor, session: None, pool: None,
+            winrt, device: device.clone(), context: context.clone(),
             size, copy: None, item, closed, closed_token,
         })
+    }
+
+    fn activate(&mut self, size: SizeInt32) -> Result<()> {
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&self.winrt, FORMAT, 2, size)?;
+        let session = pool.CreateCaptureSession(&self.item)?;
+        let _ = session.SetIsCursorCaptureEnabled(true);
+        let _ = session.SetIsBorderRequired(false);
+        if let Err(error) = session.StartCapture() {
+            let _ = session.Close();
+            let _ = pool.Close();
+            return Err(error.into());
+        }
+        self.session = Some(session);
+        self.pool = Some(pool);
+        self.size = size;
+        Ok(())
+    }
+
+    fn deactivate(&mut self) {
+        if let Some(session) = self.session.take() {
+            let _ = session.Close();
+        }
+        if let Some(pool) = self.pool.take() {
+            let _ = pool.Close();
+        }
+        self.copy = None;
+    }
+
+    pub fn pending(&self) -> bool {
+        self.pool.is_none()
+    }
+
+    fn capturable_size(&self) -> Result<Option<SizeInt32>> {
+        if self.is_monitor {
+            return Ok(Some(self.size));
+        }
+        if unsafe { IsIconic(self.hwnd).as_bool() } {
+            return Ok(None);
+        }
+        let size = self.item.Size()?;
+        Ok(usable_size(size).then_some(size))
     }
 
     pub fn acquire(&mut self) -> Result<AcquireOutcome> {
         if self.closed.load(Ordering::Acquire) {
             return Ok(AcquireOutcome::Closed);
         }
+        let Some(size) = self.capturable_size()? else {
+            // Discard queued surfaces so restoration starts with a fresh frame.
+            self.deactivate();
+            return Ok(AcquireOutcome::Empty);
+        };
+        if self.pending() {
+            if let Err(error) = self.activate(size) {
+                // The game may minimize between measuring and starting the session.
+                if self.capturable_size()?.is_none() {
+                    return Ok(AcquireOutcome::Empty);
+                }
+                return Err(error);
+            }
+        }
+        let pool = self.pool.as_ref().context("WGC frame pool")?;
         // A null WinRT object (empty queue) is projected as Err(S_OK).
-        let mut frame = match self.pool.TryGetNextFrame() {
+        let mut frame = match pool.TryGetNextFrame() {
             Ok(frame) => frame,
             Err(err) if err.code().is_ok() => return Ok(AcquireOutcome::Empty),
             Err(err) => return Err(err.into()),
         };
         // The source may run at 144 Hz while we send 30 fps. Prefer the
         // newer of the two pool surfaces, without copying the stale one.
-        match self.pool.TryGetNextFrame() {
+        match pool.TryGetNextFrame() {
             Ok(latest) => {
                 frame.Close()?;
                 frame = latest;
@@ -393,7 +491,7 @@ impl WgcCapturer {
             Err(_) => {}
         }
         let size = frame.ContentSize()?;
-        if size.Width <= 0 || size.Height <= 0 {
+        if !usable_size(size) {
             frame.Close()?;
             return Ok(AcquireOutcome::Empty);
         }
@@ -401,7 +499,7 @@ impl WgcCapturer {
             frame.Close()?;
             drop(frame);
             self.copy = None;
-            self.pool.Recreate(&self.winrt, FORMAT, 2, size)?;
+            pool.Recreate(&self.winrt, FORMAT, 2, size)?;
             self.size = size;
             return Ok(AcquireOutcome::Resized);
         }
@@ -442,14 +540,23 @@ impl WgcCapturer {
 impl Drop for WgcCapturer {
     fn drop(&mut self) {
         let _ = self.item.RemoveClosed(self.closed_token);
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        self.deactivate();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_auto_share_game_exe;
+    use super::{is_auto_share_game_exe, usable_size, SizeInt32};
+
+    #[test]
+    fn tiny_window_frames_never_resize_the_pool() {
+        let usable = |width, height| usable_size(SizeInt32 { Width: width, Height: height });
+        assert!(!usable(0, 0));
+        assert!(!usable(160, 28));
+        assert!(!usable(31, 1080));
+        assert!(usable(32, 32));
+        assert!(usable(2560, 1440));
+    }
 
     #[test]
     fn auto_share_matches_exact_game_stems_only() {

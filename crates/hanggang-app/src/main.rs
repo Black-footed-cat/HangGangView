@@ -29,12 +29,12 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use windows::Win32::{
-    Foundation::{HANDLE, HWND},
+    Foundation::{GlobalFree, HANDLE, HWND},
     Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
     System::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
         DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
-        Memory::{GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
         WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
     },
     UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F10, VK_F9},
